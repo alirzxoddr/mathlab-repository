@@ -1,21 +1,20 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "mathlab-enterprise",
+  "name": "mathlab-repository",
   "main": "src/worker.js",
   "compatibility_date": "2026-12-11",
   "observability": {
     "enabled": true
   },
-  // Static Assets served directly at Edge with UNLIMITED free bandwidth & 0 Worker quota!
   "assets": {
     "directory": "./public",
     "binding": "ASSETS"
   },
-  // Cloudflare D1 Edge SQLite (supports Global Read Replication via Sessions API)
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "mathlab-enterprise-db",
+      "database_id": "ec6acde7-70e0-487c-b0cb-40072a92efaa",
       "migrations_dir": "migrations"
     }
   ],
