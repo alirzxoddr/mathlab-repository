@@ -1,0 +1,27 @@
+{
+  "name": "MATHLAB — آزمایشگاه ریاضی کنکور",
+  "short_name": "MATHLAB",
+  "description": "سامانه ابری امن و بدون داون‌تایم آزمون آنلاین، کارنامه هوشمند و تدریس ریاضی کنکور مثلب",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b1120",
+  "theme_color": "#1e1b4b",
+  "dir": "rtl",
+  "lang": "fa",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

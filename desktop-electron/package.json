@@ -1,0 +1,24 @@
+{
+  "name": "mathlab-desktop",
+  "version": "4.0.0",
+  "description": "MATHLAB Desktop App for Windows",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build-win": "electron-builder --win"
+  },
+  "build": {
+    "appId": "ir.mathlab.desktop",
+    "productName": "MATHLAB",
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

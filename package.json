@@ -1,0 +1,31 @@
+{
+  "name": "mathlab-enterprise-v5-video-vault",
+  "version": "5.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_PASSWORD": {
+        "description": "Strong owner password for /#admin Control Panel (change from default!)"
+      },
+      "JWT_SECRET": {
+        "description": "Random 64-char secret for signing HttpOnly owner session tokens"
+      },
+      "TURNSTILE_SITE_KEY": {
+        "description": "Optional: Cloudflare Turnstile Site Key (free unlimited anti-bot)"
+      },
+      "TURNSTILE_SECRET_KEY": {
+        "description": "Optional: Cloudflare Turnstile Secret Key for server-side siteverify"
+      }
+    }
+  }
+}

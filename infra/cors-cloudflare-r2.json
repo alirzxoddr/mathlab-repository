@@ -1,0 +1,23 @@
+[
+  {
+    "AllowedOrigins": [
+      "https://YOUR-MATHLAB-DOMAIN.workers.dev"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "HEAD",
+      "PUT",
+      "POST",
+      "DELETE"
+    ],
+    "AllowedHeaders": [
+      "*"
+    ],
+    "ExposeHeaders": [
+      "ETag",
+      "Content-Length",
+      "Content-Range"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]

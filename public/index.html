@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MATHLAB — آزمایشگاه ریاضی کنکور</title>
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#1e1b4b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="/icons/icon-192.png" alt="MATHLAB" />
+      <div>
+        <h1>MATHLAB | مثلب</h1>
+        <small>معماری ابری Enterprise Edge — نسخه v5 (گاوصندوق ویدیویی رمزنگاری‌شده AES-128)</small>
+      </div>
+    </div>
+    <div class="header-badges">
+      <span id="pendingQueueBadge" class="badge warn hidden"></span>
+      <span id="cloudBadge" class="badge">در حال اتصال...</span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="active" data-tab="exams">📝 آزمون‌های آنلاین</button>
+    <button data-tab="lessons">🎬 تدریس و جزوات</button>
+    <button data-tab="admin">🛡️ پنل کنترل مدرس</button>
+  </nav>
+
+  <main>
+    <div id="queueBanner" class="msg warn hidden">
+      پاسخنامه ذخیره شده در صف ارسال هوشمند دارید. به‌محض پایداری اینترنت به‌صورت خودکار ثبت می‌شود.
+      <button class="btn secondary sm" data-action="flush-queue">ارسال الان</button>
+    </div>
+
+    <!-- TAB 1: EXAMS -->
+    <section id="tab-exams">
+      <div id="examListView">
+        <div class="card">
+          <h2 class="card-title">آزمون‌های آنلاین مثلب</h2>
+          <p class="card-sub">
+            ذخیره خودکار لحظه‌ای پاسخ‌ها، ضدقطعی اینترنت و محاسبه آنلاین درصد کنکوری، تراز تخمینی و رتبه زنده.
+          </p>
+        </div>
+        <div id="examsGrid" class="grid"></div>
+      </div>
+
+      <div id="examRunnerView" class="hidden">
+        <div class="card card-row">
+          <div>
+            <h2 id="runTitle" class="card-title"></h2>
+            <small id="runSub" class="card-sub"></small>
+          </div>
+          <div class="btn-group">
+            <span class="badge ok">ذخیره خودکار فعال</span>
+            <span id="timerBox" class="badge">00:00</span>
+            <button class="btn secondary" data-action="exit-exam">انصراف</button>
+          </div>
+        </div>
+        <div class="card">
+          <label for="studentName">نام و نام خانوادگی دانش‌آموز (برای صدور کارنامه):</label>
+          <input id="studentName" placeholder="مثلاً: علی رضایی" />
+        </div>
+        <div id="questionsContainer"></div>
+        <div id="submitStatusMsg"></div>
+        <button id="submitExamBtn" class="btn full lg" data-action="submit-exam">
+          ✅ پایان آزمون و دریافت کارنامه هوشمند
+        </button>
+      </div>
+
+      <div id="karnamehView" class="hidden"></div>
+    </section>
+
+    <!-- TAB 2: LESSONS & ENCRYPTED VIDEO VAULT -->
+    <section id="tab-lessons" class="hidden">
+      <div class="card">
+        <div class="card-row">
+          <div>
+            <h2 class="card-title">🔐 گاوصندوق ویدیوهای قفل‌دار (AES-128 HLS)</h2>
+            <p class="card-sub">
+              ویدیوهای اختصاصی با کلید AES-128 لحظه‌ای، نشست قفل‌شده به دستگاه و واترمارک هوشمند پخش می‌شوند (سازگار با ویندوز، اندروید و آیفون).
+            </p>
+          </div>
+          <div id="studentSessionBadge" class="badge warn">قفل (نیازمند کد اشتراک)</div>
+        </div>
+        <div id="studentUnlockBox" class="mt-12">
+          <div id="unlockMsg"></div>
+          <form id="studentUnlockForm" class="card-row">
+            <input id="studentCodeInput" placeholder="کد اشتراک دانش‌آموزی را وارد کنید (مثلاً: MLAB-7K4P-9X2M-3Q8N)" autocomplete="off" required />
+            <button type="submit" class="btn">🔓 باز کردن قفل ویدیوها</button>
+          </form>
+        </div>
+        <div id="studentActiveBox" class="hidden mt-12 card-row">
+          <span id="studentActiveInfo" class="badge ok"></span>
+          <button class="btn secondary sm" data-action="student-logout">خروج از کد اشتراک</button>
+        </div>
+      </div>
+
+      <!-- Active Encrypted Video Stage (HLS.js + Native iOS Safari + Moving Forensic Watermark) -->
+      <div id="vaultPlayerCard" class="card hidden">
+        <div class="card-row">
+          <h3 id="vaultPlayerTitle" class="card-title"></h3>
+          <button class="btn secondary sm" data-action="close-vault-player">بستن پلیر</button>
+        </div>
+        <div id="vaultStage" class="vault-stage">
+          <video id="vaultVideoEl" class="vault-video" controls controlsList="nodownload" playsinline></video>
+          <div id="vaultWatermark" class="vault-watermark"></div>
+        </div>
+        <small id="vaultPlayerStatus" class="card-sub"></small>
+      </div>
+
+      <div id="vaultVideosGrid" class="grid"></div>
+
+      <div class="card mt-12">
+        <h2 class="card-title">🎬 تدریس‌های عمومی و جزوات PDF</h2>
+        <p class="card-sub">پخش از آپارات / ابرآروان و دانلود مستقیم جزوه‌ها از استخر فضای ابری.</p>
+      </div>
+      <div id="lessonsGrid" class="grid"></div>
+    </section>
+
+    <!-- TAB 3: OWNER CONTROL PANEL -->
+    <section id="tab-admin" class="hidden">
+      <div id="adminLoginCard" class="card login-card">
+        <h2 class="card-title">🔐 ورود امن مالک سایت</h2>
+        <p class="card-sub">مجهز به کوکی HttpOnly ضد XSS، قفل هوشمند ضد Brute-Force و تایید ضدربات Turnstile.</p>
+        <div id="loginMsg"></div>
+        <form id="adminLoginForm">
+          <label for="adminUser">نام کاربری (Username)</label>
+          <input id="adminUser" value="admin" autocomplete="username" required />
+          <label for="adminPass">رمز عبور (Password)</label>
+          <input id="adminPass" type="password" placeholder="رمز عبور پنل مدرس" autocomplete="current-password" required />
+          <div id="loginTurnstileSlot" class="turnstile-slot"></div>
+          <button type="submit" class="btn full">ورود به پنل مدیریت</button>
+        </form>
+      </div>
+
+      <div id="adminDashboard" class="hidden">
+        <div id="defaultPassAlert" class="msg warn hidden">
+          ⚠️ هشدار امنیتی: هنوز رمز پیش‌فرض (mathlab1405) فعال است! لطفاً در Cloudflare Settings متغیر ADMIN_PASSWORD را تغییر دهید.
+        </div>
+
+        <div class="card card-row">
+          <div>
+            <h2 class="card-title">🎛️ پنل مدیریت Enterprise MATHLAB</h2>
+            <small id="ownerLabel" class="card-sub"></small>
+          </div>
+          <div class="btn-group">
+            <button class="btn secondary" data-action="backup">💾 بکاپ کامل JSON</button>
+            <button class="btn secondary" data-action="logout-all">🔒 خروج از همه دستگاه‌ها</button>
+            <button class="btn danger" data-action="logout">خروج</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <h3 class="card-title">☁️ وضعیت استخر فضای ابری (Multi-Cloud S3 + D1 Edge)</h3>
+            <button class="btn secondary sm" data-action="refresh-storage">بروزرسانی</button>
+          </div>
+          <div id="storageStatusBox" class="mt-12">در حال بررسی...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <h3 class="card-title">📊 سهمیه آپلود ماهانه (معماری ۱۰۰ گیگابایت در ماه) و شاردهای ذخیره‌سازی</h3>
+            <button class="btn secondary sm" data-action="refresh-vault-quota">بروزرسانی</button>
+          </div>
+          <div id="vaultQuotaBox" class="mt-12">در حال بررسی...</div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">🔑 مدیریت قفل ویدیوها و صدور کد اشتراک دانش‌آموز</h3>
+          <p class="card-sub">
+            هر کد اشتراک به تعداد محدودی دستگاه (پیش‌فرض ۲ دستگاه) قفل می‌شود تا در کانال تلگرام پخش نشود و در هر لحظه قابل مسدودسازی است.
+          </p>
+          <div id="codeCreateMsg"></div>
+          <div class="grid">
+            <div><label for="acStudent">نام دانش‌آموز</label><input id="acStudent" placeholder="مثلاً: سارا احمدی" /></div>
+            <div><label for="acScope">دسترسی مبحثی (* = همه ویدیوها)</label><input id="acScope" value="*" placeholder="* یا مثلثات,حد" /></div>
+            <div><label for="acDevices">حداکثر دستگاه مجاز</label><input id="acDevices" type="number" value="2" min="1" max="10" /></div>
+            <div><label for="acDays">اعتبار (روز)</label><input id="acDays" type="number" value="90" min="1" max="730" /></div>
+          </div>
+          <div class="btn-group">
+            <button class="btn" data-action="create-access-code">✨ صدور کد اشتراک جدید</button>
+            <button class="btn secondary" data-action="refresh-access-codes">بروزرسانی لیست کدها</button>
+          </div>
+          <div id="generatedCodeResult" class="mt-12"></div>
+          <div id="accessCodesTable" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">📤 موتور آپلود قطعه‌ای فایل‌های حجیم (پشتیبانی از ویدیوهای ۳۰۰ مگ تا ۵ گیگ)</h3>
+          <p class="card-sub">
+            فایل‌های بالای ۱۵ مگابایت به‌صورت خودکار در تکه‌های ۱۰ مگابایتی و موازی (۳ تکه هم‌زمان با تلاش مجدد خودکار) مستقیماً روی فضای ابری آپلود می‌شوند؛ بدون مصرف رم سرور!
+          </p>
+          <div id="uploadMsg"></div>
+          <div class="grid">
+            <div>
+              <label for="cloudFile">انتخاب فایل (ویدیو MP4، جزوه PDF یا تصویر)</label>
+              <input id="cloudFile" type="file" />
+            </div>
+            <div>
+              <label for="cloudFolder">پوشه مقصد</label>
+              <select id="cloudFolder">
+                <option value="videos">ویدیوهای تدریس (videos)</option>
+                <option value="handouts">جزوات PDF (handouts)</option>
+                <option value="exam-images">تصاویر سوالات (exam-images)</option>
+              </select>
+            </div>
+            <div>
+              <label for="cloudTargetNode">مقصد ذخیره‌سازی (استخر ابری)</label>
+              <select id="cloudTargetNode">
+                <option value="">انتخاب هوشمند (باکت دارای فضای خالی بیشتر)</option>
+              </select>
+            </div>
+          </div>
+          <div class="btn-group">
+            <button id="uploadBtn" class="btn" data-action="upload-file">🚀 شروع آپلود ابری</button>
+            <button id="cancelUploadBtn" class="btn danger hidden" data-action="cancel-upload">لغو و پاک‌سازی تکه‌ها</button>
+          </div>
+          <div id="uploadProgressBox" class="upload-progress-box hidden">
+            <div class="card-row">
+              <strong id="uploadPctText">0%</strong>
+              <span id="uploadSpeedText" class="badge">0 MB/s</span>
+            </div>
+            <div class="bar-bg"><div id="uploadBarFill" class="bar-fill"></div></div>
+            <div class="upload-meta">
+              <span id="uploadBytesText">0 MB / 0 MB</span>
+              <span id="uploadPartsText">تکه 0 از 0</span>
+            </div>
+          </div>
+          <div id="uploadResult" class="mt-12"></div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">🎬 انتشار تدریس و جزوه جدید</h3>
+          <div id="lessonMsg"></div>
+          <div class="grid">
+            <div><label for="lTitle">عنوان تدریس</label><input id="lTitle" placeholder="مثلاً: حل ویدیویی مینی‌ست ۱ مثلثات" /></div>
+            <div><label for="lTopic">مبحث</label><input id="lTopic" placeholder="مثلاً: مثلثات" /></div>
+          </div>
+          <label for="lVideo">لینک ویدیو (فقط https معتبر — آپارات / ابرآروان / MP4)</label>
+          <input id="lVideo" placeholder="https://..." />
+          <label for="lPdf">لینک جزوه PDF (اختیاری)</label>
+          <input id="lPdf" placeholder="https://..." />
+          <label for="lDesc">توضیحات</label>
+          <textarea id="lDesc" rows="2"></textarea>
+          <button class="btn" data-action="publish-lesson">انتشار تدریس</button>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">📝 ساخت آزمون آنلاین جدید</h3>
+          <div id="examCreateMsg"></div>
+          <div class="grid">
+            <div><label for="eTitle">عنوان آزمون</label><input id="eTitle" placeholder="مثلاً: مینی‌ست شماره ۱ مثلثات" /></div>
+            <div><label for="eSub">زیرعنوان</label><input id="eSub" placeholder="ویژه آزمون ماز" /></div>
+            <div><label for="eDur">مدت زمان (دقیقه)</label><input id="eDur" type="number" value="20" /></div>
+          </div>
+          <label for="eQuestions">سوالات به فرمت JSON (پشتیبانی کامل از فرمول‌های KaTeX)</label>
+          <textarea id="eQuestions" rows="8">[
+  {
+    "id": "q1",
+    "topic": "مثلثات",
+    "text": "اگر $\\sin x + \\cos x = \\frac{1}{2}$ باشد، مقدار $\\sin 2x$ کدام است؟",
+    "options": ["$-\\frac{3}{4}$", "$\\frac{3}{4}$", "$-\\frac{1}{2}$", "$\\frac{1}{4}$"],
+    "correct_index": 0,
+    "explanation": "با به توان دو رساندن طرفین: $1 + \\sin 2x = \\frac{1}{4} \\Rightarrow \\sin 2x = -\\frac{3}{4}$"
+  }
+]</textarea>
+          <div id="jsonPreview" class="preview-box"></div>
+          <button class="btn" data-action="publish-exam">ذخیره و انتشار آزمون</button>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <h3 class="card-title">📊 کارنامه‌های ثبت‌شده دانش‌آموزان</h3>
+            <button class="btn secondary sm" data-action="refresh-subs">بروزرسانی لیست</button>
+          </div>
+          <div id="subsTable" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <h3 class="card-title">🛡️ امنیت، نشست‌های فعال و لاگ ممیزی (Audit Trail)</h3>
+            <button class="btn secondary sm" data-action="refresh-security">بروزرسانی</button>
+          </div>
+          <h4>نشست‌های فعال مالک سایت:</h4>
+          <div id="activeSessionsTable" class="table-wrap"></div>
+          <h4 class="mt-12">آخرین رویدادهای امنیتی و مدیریتی:</h4>
+          <div id="auditLogsTable" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,28 @@
+{
+  "description": "Recommended Cloudflare Free Zone WAF & Rate Limiting Rules (once custom domain is attached)",
+  "free_plan_budget": {
+    "managed_rulesets": "Cloudflare Free Managed Ruleset (enabled automatically)",
+    "custom_rules_max": 5,
+    "rate_limiting_rules_max": 1
+  },
+  "custom_rules": [
+    {
+      "name": "Block Known Bad Scanners & SQLi/Traversal Probes",
+      "expression": "(http.request.uri.path contains \"..\" or http.request.uri.path contains \".env\" or http.request.uri.path contains \"wp-login\")",
+      "action": "block"
+    },
+    {
+      "name": "Challenge Suspicious Login Requests",
+      "expression": "(http.request.uri.path eq \"/api/auth/login\" and http.request.method eq \"POST\" and not cf.client.bot)",
+      "action": "managed_challenge"
+    }
+  ],
+  "rate_limiting_rule": {
+    "name": "Protect Auth & Exam Submit from Burst Floods",
+    "expression": "(http.request.uri.path eq \"/api/auth/login\" and http.request.method eq \"POST\")",
+    "requests_per_period": 10,
+    "period_seconds": 10,
+    "mitigation_timeout_seconds": 10,
+    "action": "block"
+  }
+}
