@@ -1263,6 +1263,30 @@
     await loadExams();
     loadLessons();
     flushPendingQueue();
+    // میانبر مخفی ورود به پنل مدرس: Ctrl + Shift + A (دسکتاپ)
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
+    e.preventDefault();
+    showTab("admin");
+  }
+});
+
+// میانبر مخفی موبایل: ۵ بار لمس سریع روی لوگوی MATHLAB
+let logoTaps = 0;
+let logoTimer = null;
+const brandEl = document.querySelector(".brand");
+if (brandEl) {
+  brandEl.addEventListener("click", () => {
+    logoTaps++;
+    clearTimeout(logoTimer);
+    if (logoTaps >= 5) {
+      logoTaps = 0;
+      showTab("admin");
+    } else {
+      logoTimer = setTimeout(() => { logoTaps = 0; }, 1500);
+    }
+  });
+}
     if (window.location.hash === "#admin") showTab("admin");
   });
 })();
