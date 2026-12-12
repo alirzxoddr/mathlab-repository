@@ -480,8 +480,7 @@ export async function handleTelegramWebhookUpdate(request, env, db, ctx, meta) {
             if (r.last_message_preview) lines.push(`  <i>«${escapeHtml(r.last_message_preview.slice(0, 70))}»</i>`);
           }
           lines.push(``, `برای پاسخ سریع: روی پیام دانش‌آموز Reply بزنید یا بنویسید: <code>/reply CH-XXXXX متن پاسخ</code>`);
-          await tgBotApi(token, "sendMessage", { chat_id: chatId, text: lines.join("
-"), parse_mode: "HTML" });
+          await tgBotApi(token, "sendMessage", { chat_id: chatId, text: lines.join("\n"), parse_mode: "HTML" });
         }
         return new Response("OK", { status: 200 });
       }
