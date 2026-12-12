@@ -326,18 +326,6 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_orders_user_created ON payment_orders (user_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_auth ON payment_orders (gateway_authority)`,
   `CREATE INDEX IF NOT EXISTS idx_enroll_user ON student_enrollments (user_id, status)`,
-  `CREATE TABLE IF NOT EXISTS sms_webhook_logs (
-    id TEXT PRIMARY KEY,
-    dedup_hash TEXT UNIQUE NOT NULL,
-    sender TEXT NOT NULL DEFAULT '',
-    raw_preview TEXT NOT NULL DEFAULT '',
-    parsed_deposit INTEGER NOT NULL DEFAULT 0,
-    extracted_toman INTEGER NOT NULL DEFAULT 0,
-    matched_order_code TEXT NOT NULL DEFAULT '',
-    result_status TEXT NOT NULL DEFAULT 'ignored',
-    result_note TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
   `CREATE TABLE IF NOT EXISTS tg_processed_updates (
     update_id INTEGER PRIMARY KEY,
     processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -588,7 +576,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v8.4-pure-telegram-fortress",
+          engine: "mathlab-enterprise-v8.4.1-pure-telegram-fortress",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -4008,7 +3996,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v8.4-pure-telegram-fortress",
+            engine: "mathlab-enterprise-v8.4.1-pure-telegram-fortress",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),

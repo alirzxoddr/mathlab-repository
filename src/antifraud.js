@@ -275,9 +275,9 @@ export async function evaluateOrderRisk(
          FROM payment_orders
          WHERE (user_id = ? OR student_phone = ?)
            AND status IN ('pending_review', 'provisional')
-           AND created_at >= datetime('now', '-24 hours')`
+           AND created_at >= ?`
       )
-      .bind(user.id, user.phone),
+      .bind(user.id, user.phone, new Date(Date.now() - 24 * 3600 * 1000).toISOString()),
     db
       .prepare(
         `SELECT COUNT(*) AS ip_bad_cnt

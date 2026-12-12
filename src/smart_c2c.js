@@ -9,7 +9,7 @@
  *     bank deposit SMS to POST /api/payments/sms-webhook with X-Webhook-Secret.
  *  4. Server verifies secret + optional bank sender allowlist + parses Iranian bank deposit SMS
  *     (ignoring OTPs, withdrawals, and account balance lines) -> matches the exact unique
- *     pending_sms order -> atomically fulfills order & generates device-locked Access Code!
+ *     quoted / pending_review / provisional order -> atomically fulfills order & generates device-locked Access Code!
  */
 
 import { normalizeDigits } from "./accounts.js";
@@ -210,11 +210,14 @@ export function parseIranianBankDepositSms(rawBody) {
  */
 export async function allocateUniquePayableAmount(db, baseAmountToman) {
   const nowSec = Math.floor(Date.now() / 1000);
+  const cutoff24hIso = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const { results } = await db
     .prepare(
-      "SELECT payable_amount_toman FROM payment_orders WHERE status = 'pending_sms' AND expires_at_ts > ?"
+      `SELECT payable_amount_toman FROM payment_orders
+       WHERE (status = 'quoted' AND expires_at_ts > ?)
+          OR (status IN ('pending_review', 'provisional') AND created_at >= ?)`
     )
-    .bind(nowSec)
+    .bind(nowSec, cutoff24hIso)
     .all();
 
   const busy = new Set((results || []).map((r) => Number(r.payable_amount_toman || 0)));
