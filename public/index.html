@@ -611,7 +611,8 @@
                     <label class="check-row"><input id="psZbEnabled" type="checkbox" /> فعال‌سازی درگاه زیبال (v1)</label>
                     <label class="check-row"><input id="psZbSandbox" type="checkbox" /> حالت آزمایشی زیبال (مرچنت تستی zibal)</label>
                     <label class="check-row"><input id="psPpEnabled" type="checkbox" /> فعال‌سازی درگاه پی‌پینگ (v3)</label>
-                    <label class="check-row"><input id="psCardEnabled" type="checkbox" /> فعال‌سازی پرداخت کارت‌به‌کارت (آماده فروش فوری بدون اینماد)</label>
+                    <label class="check-row"><input id="psSmartC2cEnabled" type="checkbox" /> <strong>فعال‌سازی کارت‌به‌کارت هوشمند (مبلغ یکتا + تایید خودکار پیامک بانکی)</strong></label>
+                    <label class="check-row"><input id="psCardEnabled" type="checkbox" /> فعال‌سازی کارت‌به‌کارت دستی (ارسال فیش و تایید مدرس)</label>
                   </div>
                   <div>
                     <label for="psCardNumber">شماره کارت ۱۶ رقمی (برای کارت‌به‌کارت)</label>
@@ -624,7 +625,62 @@
                 </div>
                 <label for="psCardInst">توضیحات راهنمای کارت‌به‌کارت برای دانش‌آموز</label>
                 <textarea id="psCardInst" rows="2"></textarea>
-                <button class="btn" data-action="save-payment-settings">ذخیره تنظیمات درگاه‌ها</button>
+                <div class="webhook-box">
+                  <div class="card-row">
+                    <strong>تنظیمات اتصال پیامک بانکی (کارت‌به‌کارت هوشمند)</strong>
+                    <button type="button" class="btn secondary sm" data-action="rotate-sms-secret">تولید کلید امنیتی جدید</button>
+                  </div>
+                  <div class="grid-2 mt-12">
+                    <div>
+                      <label for="psSmartExpiry">مهلت واریز هر فاکتور (دقیقه)</label>
+                      <input id="psSmartExpiry" type="number" value="30" min="10" max="120" />
+                    </div>
+                    <div>
+                      <label for="psSmartSenders">شماره فرستنده مجاز بانک (اختیاری — جداشده با ویرگول برای ضدجعل)</label>
+                      <input id="psSmartSenders" dir="ltr" placeholder="مثلاً: 700717,20004000,200033,200060,20000" />
+                    </div>
+                  </div>
+                  <label>آدرس وبهوک پیامک (برای قرار دادن در iOS Shortcuts یا اپ Forward SMS اندروید):</label>
+                  <div class="webhook-line">
+                    <input id="psWebhookUrlDisplay" readonly />
+                    <button type="button" class="btn secondary sm" data-action="copy-input" data-target="psWebhookUrlDisplay">کپی آدرس</button>
+                  </div>
+                  <label class="mt-12">کلید امنیتی وبهوک (هدر <code>X-Webhook-Secret</code> یا پارامتر <code>?secret=...</code>):</label>
+                  <div class="webhook-line">
+                    <input id="psWebhookSecretDisplay" readonly />
+                    <button type="button" class="btn secondary sm" data-action="copy-input" data-target="psWebhookSecretDisplay">کپی کلید</button>
+                  </div>
+                  <label class="mt-12">لینک آماده کامل (شامل کلید — مناسب اپ‌های ساده اندروید و iOS):</label>
+                  <div class="webhook-line">
+                    <input id="psWebhookFullDisplay" readonly />
+                    <button type="button" class="btn secondary sm" data-action="copy-input" data-target="psWebhookFullDisplay">کپی لینک کامل</button>
+                  </div>
+                </div>
+                <div class="mt-12">
+                  <button class="btn" data-action="save-payment-settings">ذخیره تنظیمات درگاه‌ها</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-row">
+                  <h3 class="card-title">شبیه‌ساز تست پیامک بانکی و گزارش وبهوک (کارت‌به‌کارت هوشمند)</h3>
+                  <button class="btn secondary sm" data-action="refresh-sms-logs">بروزرسانی لاگ پیامک</button>
+                </div>
+                <p class="card-sub">متن یک پیامک واریز بانک خودتان را اینجا بگذارید تا مطمئن شوید موتور تحلیلگر سایت مبلغ واریزی را دقیق تشخیص می‌دهد و مانده حساب را نادیده می‌گیرد.</p>
+                <div id="smsSimMsg" class="mt-12"></div>
+                <div class="grid-2 mt-12">
+                  <div>
+                    <label for="smsSimSender">شماره فرستنده بانک (تست)</label>
+                    <input id="smsSimSender" dir="ltr" value="700717" placeholder="مثلاً 700717 یا 200033" />
+                  </div>
+                  <div style="display:flex;align-items:flex-end;padding-bottom:12px;">
+                    <label class="check-row mb-0"><input id="smsSimCommit" type="checkbox" /> در صورت تطابق مبلغ، سفارش واقعی را همین الان تایید و کد صادر کن</label>
+                  </div>
+                </div>
+                <label for="smsSimBody">متن پیامک واریز بانک</label>
+                <textarea id="smsSimBody" rows="3" placeholder="مثلاً: بانک ملی ایران&#10;انتقال وجه: +20,003,470 ریال&#10;مانده: 54,120,000 ریال"></textarea>
+                <button class="btn secondary" data-action="simulate-sms">اجرای تست تحلیلگر پیامک</button>
+                <div id="adminSmsLogsTable" class="table-wrap mt-16"></div>
               </div>
 
               <div class="card">
