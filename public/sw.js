@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mathlab-ent-v7.1-pro-ui';
+const CACHE_NAME = 'mathlab-ent-v8.0-commerce';
 const CORE = ['/', '/styles.css', '/app.js', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

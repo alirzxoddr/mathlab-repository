@@ -11,9 +11,21 @@
   const API = window.location.origin;
   const DRAFT_KEY = "mathlab_active_exam_draft_v4";
   const QUEUE_KEY = "mathlab_pending_submissions_v4";
-  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v71";
+  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v80";
   const THEME_KEY = "mathlab_theme_v71";
   const DEVICE_ID_KEY = "mathlab_device_fingerprint_v5";
+
+  let coursesCache = [];
+  let paymentConfig = { gateways: [], card_to_card: null };
+  let coursePriceFilter = "all";
+  let courseSearchQuery = "";
+  let currentUser = null;
+  let userEnrollments = [];
+  let userOrders = [];
+  let userExamHistory = [];
+  let pendingCheckoutCourseId = null;
+  let activeCheckoutCourse = null;
+  let selectedGatewayId = "";
 
   let katexReadyPromise = null;
   let hlsReadyPromise = null;
@@ -63,6 +75,25 @@
 
   function toFaDigits(v) {
     return String(v ?? "").replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+  }
+
+  function formatToman(num) {
+    const n = Math.floor(Number(num || 0));
+    if (n <= 0) return "رایگان";
+    return toFaDigits(n.toLocaleString("en-US")) + " تومان";
+  }
+
+  async function copyText(text, btnEl) {
+    try {
+      await navigator.clipboard.writeText(String(text));
+      if (btnEl) {
+        const old = btnEl.textContent;
+        btnEl.textContent = "کپی شد!";
+        setTimeout(() => { btnEl.textContent = old; }, 1600);
+      }
+    } catch {
+      prompt("کد را کپی کنید:", String(text));
+    }
   }
 
   // ---- THEME (ACADEMIC LIGHT DEFAULT + OPTIONAL REFINED DARK) ----
@@ -197,13 +228,15 @@
 
   // ---- NAVIGATION (SIDEBAR + MOBILE BOTTOM BAR + ADMIN SUB-TABS) ----
   const TAB_TITLES = {
+    home: "دوره‌های آموزشی رایگان و ویژه",
     exams: "آزمون‌های آنلاین و کارنامه تحلیلی",
     lessons: "کلاس‌های تدریس و جزوات PDF",
+    account: "پنل کاربری دانش‌آموز",
     admin: "میز کار مدیریت مدرس",
   };
 
   function showTab(name) {
-    ["exams", "lessons", "admin"].forEach((t) => {
+    ["home", "exams", "lessons", "account", "admin"].forEach((t) => {
       const sec = $("tab-" + t);
       if (sec) sec.classList.toggle("hidden", t !== name);
     });
@@ -215,12 +248,14 @@
     if (name === "admin") {
       checkAdminSession();
       previewExamJson();
+    } else if (name === "account") {
+      refreshUserAccount();
     }
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 
   function showAdminSection(secKey) {
-    ["overview", "codes", "content", "reports"].forEach((k) => {
+    ["courses", "orders", "overview", "codes", "content", "reports"].forEach((k) => {
       const el = $("admin-sec-" + k);
       if (el) el.classList.toggle("hidden", k !== secKey);
     });
@@ -229,8 +264,20 @@
     });
   }
 
+  function showUserSection(secKey) {
+    ["courses", "exams", "orders", "profile"].forEach((k) => {
+      const el = $("user-sec-" + k);
+      if (el) el.classList.toggle("hidden", k !== secKey);
+    });
+    document.querySelectorAll("[data-user-sec]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.userSec === secKey);
+    });
+  }
+
   function updateSummaryCounters() {
     const totalLessons = (vaultVideosCache?.length || 0) + (lessonsCache?.length || 0);
+    if ($("sideCourseCount")) $("sideCourseCount").textContent = toFaDigits(coursesCache.length);
+    if ($("heroCourseCount")) $("heroCourseCount").textContent = toFaDigits(coursesCache.length);
     if ($("sideExamCount")) $("sideExamCount").textContent = toFaDigits(examsCache.length);
     if ($("sideLessonCount")) $("sideLessonCount").textContent = toFaDigits(totalLessons);
     if ($("heroExamCount")) $("heroExamCount").textContent = toFaDigits(examsCache.length);
@@ -607,7 +654,7 @@
       ? crypto.randomUUID()
       : String(Date.now());
     startedAt = restored ? restored.startedAt : Date.now();
-    $("studentName").value = restored ? restored.studentName || "" : "";
+    $("studentName").value = restored ? restored.studentName || (currentUser ? currentUser.full_name : "") : (currentUser ? currentUser.full_name : "");
     $("submitStatusMsg").innerHTML = "";
 
     $("examListView").classList.add("hidden");
@@ -911,6 +958,10 @@
       loadAccessCodes();
       loadAdminVaultVideos();
       loadAdminContentLists();
+      loadAdminCourses();
+      loadAdminOrders();
+      loadAdminStudents();
+      loadAdminPaymentSettings();
     } catch {
       $("adminLoginCard").classList.remove("hidden");
       $("adminDashboard").classList.add("hidden");
@@ -1696,10 +1747,862 @@
     loadAccessCodes();
   }
 
+
+  // ==================== v8.0 COURSE STOREFRONT (HOME) ====================
+  function renderCoursesStorefront(list) {
+    coursesCache = list || [];
+    updateSummaryCounters();
+    const box = $("coursesStoreGrid");
+    if (!box) return;
+
+    const enrolledIds = new Set((userEnrollments || []).map((e) => e.course_id));
+    const q = courseSearchQuery.trim().toLowerCase();
+
+    const filtered = coursesCache.filter((c) => {
+      const priceOk =
+        coursePriceFilter === "all" ||
+        (coursePriceFilter === "free" && !c.is_paid) ||
+        (coursePriceFilter === "paid" && c.is_paid);
+      const searchOk =
+        !q ||
+        String(c.title || "").toLowerCase().includes(q) ||
+        String(c.topic || "").toLowerCase().includes(q) ||
+        String(c.description || "").toLowerCase().includes(q);
+      return priceOk && searchOk;
+    });
+
+    if (!filtered.length) {
+      box.innerHTML = `<div class="empty-state">
+        <svg class="ic ic-lg"><use href="#i-home"/></svg>
+        <strong>${coursesCache.length ? "دوره‌ای با این فیلتر پیدا نشد" : "هنوز دوره‌ای در صفحه اصلی تعریف نشده است"}</strong>
+        <span>${coursesCache.length ? "فیلتر رایگان/ویژه یا عبارت جستجو را تغییر دهید." : "مدرس می‌تواند از پنل مدیریت، دوره‌های رایگان و ویژه را تعریف کند تا اینجا نمایش داده شوند."}</span>
+      </div>`;
+      return;
+    }
+
+    box.innerHTML = filtered
+      .map((c) => {
+        const isEnrolled = enrolledIds.has(c.id);
+        const hasDiscount = c.is_paid && c.discount_price_toman > 0 && c.discount_price_toman < c.price_toman;
+        const priceHtml = !c.is_paid
+          ? '<span class="price-main free">کاملاً رایگان</span>'
+          : `<div>${hasDiscount ? `<span class="price-old tnum">${formatToman(c.price_toman)}</span>` : ""}<span class="price-main">${formatToman(c.effective_price_toman)}</span></div>`;
+
+        const statusBadge = isEnrolled
+          ? '<span class="cover-status open"><svg class="ic ic-sm"><use href="#i-check"/></svg>ثبت‌نام شده</span>'
+          : c.is_paid
+          ? '<span class="cover-status locked"><svg class="ic ic-sm"><use href="#i-card"/></svg>دوره ویژه</span>'
+          : '<span class="cover-status open"><svg class="ic ic-sm"><use href="#i-unlock"/></svg>دوره رایگان</span>';
+
+        const btnText = isEnrolled
+          ? "ورود به دوره در پنل من"
+          : c.is_paid
+          ? "مشاهده سرفصل و خرید دوره"
+          : "ثبت‌نام رایگان و شروع";
+        const btnAction = isEnrolled ? "go-my-courses" : "open-checkout";
+
+        return `
+          <article class="course-card">
+            <div class="course-cover theme-${esc(c.cover_theme || "blue")}">
+              <div class="course-cover-top">
+                <span class="cover-topic">${esc(c.topic)}</span>
+                ${statusBadge}
+              </div>
+              <div class="cover-math-mark tnum">
+                <span>اعتبار ${toFaDigits(c.valid_days)} روز</span>
+                <span>•</span>
+                <span>${toFaDigits((c.syllabus || []).length || 1)} سرفصل</span>
+              </div>
+            </div>
+            <div class="course-body">
+              <h3>${esc(c.title)}</h3>
+              <p>${esc(c.description || "آموزش مفهومی و حل تست‌های برگزیده کنکور ریاضی مثلب")}</p>
+              <div class="price-row">
+                ${priceHtml}
+                <span class="badge neutral tnum">حداکثر ${toFaDigits(c.max_devices)} دستگاه</span>
+              </div>
+              <button class="btn full ${isEnrolled ? "ghost" : ""}" data-action="${btnAction}" data-id="${esc(c.id)}">
+                <span>${btnText}</span>
+                <svg class="ic ic-sm"><use href="#i-arrow-left"/></svg>
+              </button>
+            </div>
+          </article>`;
+      })
+      .join("");
+  }
+
+  // ==================== CHECKOUT MODAL & PAYMENT GATEWAYS ====================
+  function closeCheckoutModal() {
+    activeCheckoutCourse = null;
+    const m = $("checkoutModal");
+    if (m) m.classList.add("hidden");
+  }
+
+  function openCheckoutModal(courseId) {
+    const course = coursesCache.find((c) => c.id === courseId);
+    if (!course) return;
+    activeCheckoutCourse = course;
+    $("ckTitle").textContent = course.title;
+    $("ckMetaBadges").innerHTML = `
+      <span class="badge">${esc(course.topic)}</span>
+      <span class="badge ${course.is_paid ? "warn" : "ok"}">${course.is_paid ? "دوره ویژه (دارای کد اشتراک)" : "دوره رایگان"}</span>
+      <span class="badge neutral tnum">اعتبار: ${toFaDigits(course.valid_days)} روز • ${toFaDigits(course.max_devices)} دستگاه</span>`;
+    $("ckDesc").textContent = course.description || "";
+    $("ckMsg").innerHTML = "";
+
+    const syl = course.syllabus || [];
+    $("ckSyllabusWrap").innerHTML = syl.length
+      ? `<strong style="font-size:0.86rem;">سرفصل‌های این دوره:</strong>
+         <ul class="syllabus-list">${syl
+           .map((s, i) => `<li><span class="badge neutral tnum">${toFaDigits(i + 1)}</span><span>${esc(s)}</span></li>`)
+           .join("")}</ul>`
+      : "";
+
+    const hasDiscount = course.is_paid && course.discount_price_toman > 0 && course.discount_price_toman < course.price_toman;
+    $("ckPriceBox").innerHTML = `
+      <span style="font-weight:700;font-size:0.88rem;">مبلغ قابل پرداخت:</span>
+      <div>${hasDiscount ? `<span class="price-old tnum">${formatToman(course.price_toman)}</span>` : ""}
+      <span class="price-main ${course.is_paid ? "" : "free"}">${course.is_paid ? formatToman(course.effective_price_toman) : "رایگان (۰ تومان)"}</span></div>`;
+
+    renderCheckoutBody();
+    $("checkoutModal").classList.remove("hidden");
+  }
+
+  function renderCheckoutBody() {
+    const body = $("ckBodyArea");
+    const course = activeCheckoutCourse;
+    if (!body || !course) return;
+
+    if (!currentUser) {
+      body.innerHTML = `
+        <div class="msg warn">برای دریافت دوره و ثبت کد اشتراک در پنل کاربری، ابتدا وارد حساب خود شوید یا در ۳۰ ثانیه ثبت‌نام کنید.</div>
+        <button class="btn full lg" data-action="checkout-need-login">ورود / ثبت‌نام سریع و ادامه خرید</button>`;
+      return;
+    }
+
+    if (!course.is_paid || course.effective_price_toman <= 0) {
+      body.innerHTML = `
+        <div class="msg ok">حساب شما (${esc(currentUser.full_name)}) آماده ثبت‌نام رایگان است؛ پس از کلیک، کد اشتراک اختصاصی در پنل شما فعال می‌شود.</div>
+        <button class="btn full lg" data-action="confirm-free-enroll">تایید ثبت‌نام رایگان و ورود به دوره</button>`;
+      return;
+    }
+
+    const gws = paymentConfig?.gateways || [];
+    if (!gws.length) {
+      body.innerHTML = `
+        <div class="msg warn">درگاه پرداخت آنلاین یا شماره کارت هنوز توسط مدرس فعال نشده است. لطفاً با پشتیبانی آکادمی در تلگرام هماهنگ کنید.</div>`;
+      return;
+    }
+
+    if (!gws.find((g) => g.id === selectedGatewayId)) {
+      selectedGatewayId = gws[0].id;
+    }
+
+    const cardInfo = paymentConfig.card_to_card;
+    const isCard = selectedGatewayId === "card_to_card";
+
+    body.innerHTML = `
+      <label class="mt-8">انتخاب روش پرداخت:</label>
+      <div class="gw-options">
+        ${gws
+          .map(
+            (g) => `
+          <button type="button" class="gw-option ${selectedGatewayId === g.id ? "selected" : ""}" data-action="pick-gateway" data-gw="${esc(g.id)}">
+            <span class="gw-radio"></span>
+            <span>${esc(g.label)}</span>
+          </button>`
+          )
+          .join("")}
+      </div>
+      ${
+        isCard && cardInfo
+          ? `<div class="bank-card-box">
+               <div class="card-row">
+                 <strong>${esc(cardInfo.card_bank || "کارت بانکی آکادمی")}</strong>
+                 <span>${esc(cardInfo.card_holder || "")}</span>
+               </div>
+               <div class="bank-card-num">${esc(cardInfo.card_number)}</div>
+               <div class="card-row">
+                 <small style="opacity:0.86;">${esc(cardInfo.instructions || "")}</small>
+                 <button type="button" class="btn secondary sm" data-action="copy-text" data-copy="${esc(cardInfo.card_number)}">کپی شماره کارت</button>
+               </div>
+             </div>
+             <label for="ckReceiptNote">کد پیگیری / ۴ رقم آخر کارت واریزکننده (الزامی):</label>
+             <input id="ckReceiptNote" placeholder="مثلاً: کد پیگیری 849201 — ساعت ۱۴:۲۰" />
+             <label for="ckReceiptFile">تصویر فیش واریزی (اختیاری — حداکثر ۵ مگابایت):</label>
+             <input id="ckReceiptFile" type="file" accept="image/*" />
+             <button id="ckSubmitBtn" class="btn full lg" data-action="confirm-paid-checkout">ثبت فیش واریزی و درخواست فعال‌سازی دوره</button>`
+          : `<button id="ckSubmitBtn" class="btn full lg" data-action="confirm-paid-checkout">انتقال به درگاه پرداخت و دریافت آنی کد اشتراک</button>`
+      }`;
+  }
+
+  async function confirmFreeEnroll() {
+    if (!activeCheckoutCourse) return;
+    const msg = $("ckMsg");
+    msg.innerHTML = '<div class="msg ok">در حال ثبت‌نام و صدور کد اشتراک رایگان...</div>';
+    try {
+      const res = await apiFetch(`/api/courses/${encodeURIComponent(activeCheckoutCourse.id)}/enroll-free`, {
+        method: "POST",
+      });
+      await unlockCodeAutomatically(res.access_code);
+      await refreshUserAccount();
+      renderCoursesStorefront(coursesCache);
+      closeCheckoutModal();
+      showTab("account");
+      showUserSection("courses");
+    } catch (e) {
+      msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function confirmPaidCheckout() {
+    if (!activeCheckoutCourse) return;
+    const msg = $("ckMsg");
+    const btn = $("ckSubmitBtn");
+    if (btn) btn.disabled = true;
+    msg.innerHTML = '<div class="msg ok">در حال برقراری ارتباط با سامانه پرداخت...</div>';
+
+    try {
+      let receiptUrl = "";
+      let receiptNote = "";
+      if (selectedGatewayId === "card_to_card") {
+        receiptNote = ($("ckReceiptNote")?.value || "").trim();
+        const fileEl = $("ckReceiptFile");
+        if (fileEl && fileEl.files && fileEl.files[0]) {
+          msg.innerHTML = '<div class="msg ok">در حال بارگذاری تصویر فیش واریزی...</div>';
+          const fd = new FormData();
+          fd.append("file", fileEl.files[0]);
+          const up = await apiFetch("/api/account/upload-receipt", { method: "POST", body: fd });
+          receiptUrl = up.receipt_url || "";
+        }
+      }
+
+      const res = await apiFetch("/api/payments/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          course_id: activeCheckoutCourse.id,
+          gateway: selectedGatewayId,
+          receipt_note: receiptNote,
+          receipt_url: receiptUrl,
+        }),
+      });
+
+      if (res.mode === "redirect" && res.payment_url) {
+        window.location.href = res.payment_url;
+        return;
+      }
+
+      if (res.mode === "card_to_card") {
+        msg.innerHTML = `<div class="msg ok">${esc(res.message)} (کد سفارش: <code>${esc(res.order_code)}</code>)</div>`;
+        await refreshUserAccount();
+        setTimeout(() => {
+          closeCheckoutModal();
+          showTab("account");
+          showUserSection("orders");
+        }, 1800);
+        return;
+      }
+
+      if (res.mode === "free" && res.access_code) {
+        await unlockCodeAutomatically(res.access_code);
+        await refreshUserAccount();
+        closeCheckoutModal();
+        showTab("account");
+      }
+    } catch (e) {
+      msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function unlockCodeAutomatically(plainCode) {
+    if (!plainCode) return false;
+    try {
+      await apiFetch("/api/student/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ access_code: plainCode, device_id: getStableDeviceId() }),
+      });
+      await refreshStudentSession();
+      await loadVaultVideos();
+      return true;
+    } catch (e) {
+      alert(e.message);
+      return false;
+    }
+  }
+
+  async function handlePaymentResultHash() {
+    const h = window.location.hash || "";
+    if (!h.startsWith("#payment-result")) return;
+    const qs = new URLSearchParams(h.split("?")[1] || "");
+    const orderCode = qs.get("order") || "";
+    const status = qs.get("status") || "";
+    const card = $("paymentResultCard");
+    if (!card) return;
+    card.classList.remove("hidden");
+
+    if (status === "paid" && orderCode) {
+      card.innerHTML = '<div class="msg ok">پرداخت تایید شد؛ در حال دریافت رسید و کد اشتراک اختصاصی...</div>';
+      try {
+        const res = await apiFetch(`/api/payments/orders/${encodeURIComponent(orderCode)}`);
+        const o = res.order;
+        card.innerHTML = `
+          <div class="card-row">
+            <div>
+              <h3 class="card-title st-ok">پرداخت موفق و فعال‌سازی دوره انجام شد!</h3>
+              <p class="card-sub">دوره: <strong>${esc(o.course_title || "")}</strong> • شماره پیگیری بانک: <code class="tnum">${esc(o.gateway_ref_id)}</code> • کد سفارش: <code>${esc(o.order_code)}</code></p>
+            </div>
+            <button class="btn secondary sm" data-action="dismiss-payment-result">بستن</button>
+          </div>
+          <div class="enrollment-code-box mt-12">
+            <div>
+              <small class="card-sub">کد اشتراک اختصاصی شما:</small><br/>
+              <code>${esc(o.issued_code_plain)}</code>
+            </div>
+            <div class="btn-group">
+              <button class="btn secondary sm" data-action="copy-text" data-copy="${esc(o.issued_code_plain)}">کپی کد</button>
+              <button class="btn sm" data-action="activate-and-watch" data-code="${esc(o.issued_code_plain)}">فعال‌سازی روی این دستگاه و ورود به کلاس</button>
+            </div>
+          </div>`;
+        await refreshUserAccount();
+      } catch {
+        card.innerHTML = `<div class="msg ok">پرداخت سفارش <code>${esc(orderCode)}</code> با موفقیت تایید شد! برای مشاهده کد اشتراک، وارد بخش «پنل کاربری من ← دوره‌های من» شوید.</div>`;
+      }
+    } else {
+      card.innerHTML = `
+        <div class="card-row">
+          <div class="msg err mb-0" style="flex:1;">پرداخت ناموفق بود یا توسط شما لغو شد (سفارش: ${esc(orderCode || "—")}). در صورت کسر وجه، مبلغ حداکثر تا ۷۲ ساعت به حساب بانکی شما بازمی‌گردد.</div>
+          <button class="btn secondary sm" data-action="dismiss-payment-result">بستن</button>
+        </div>`;
+    }
+    history.replaceState(null, "", window.location.pathname);
+  }
+
+  // ==================== FULL STUDENT ACCOUNT PORTAL ====================
+  function switchAuthMode(mode) {
+    const isReg = mode === "register";
+    $("authSwitchLogin").classList.toggle("active", !isReg);
+    $("authSwitchRegister").classList.toggle("active", isReg);
+    $("userLoginForm").classList.toggle("hidden", isReg);
+    $("userRegisterForm").classList.toggle("hidden", !isReg);
+    $("userAuthMsg").innerHTML = "";
+  }
+
+  function updateHeaderAndSidebarAccountUI() {
+    const topTxt = $("topbarAccountText");
+    const sideTitle = $("sidePassTitle");
+    const sideSub = $("sidePassSub");
+    const heroBtn = $("heroCtaAccountBtn");
+    if (currentUser) {
+      if (topTxt) topTxt.textContent = currentUser.full_name;
+      if (sideTitle) sideTitle.textContent = currentUser.full_name;
+      if (sideSub) sideSub.textContent = `${currentUser.grade} • ${toFaDigits(userEnrollments.length)} دوره فعال`;
+      if (heroBtn) heroBtn.querySelector("span").textContent = "ورود به دوره‌های من";
+    } else {
+      if (topTxt) topTxt.textContent = "ورود / ثبت‌نام";
+      if (sideTitle) sideTitle.textContent = "حساب کاربری دانش‌آموز";
+      if (sideSub) sideSub.textContent = "ورود یا ثبت‌نام برای دریافت دوره‌ها";
+      if (heroBtn) heroBtn.querySelector("span").textContent = "ورود به پنل کاربری";
+    }
+  }
+
+  function renderUserDashboard() {
+    if (!currentUser) {
+      $("userAuthCard").classList.remove("hidden");
+      $("userDashboardView").classList.add("hidden");
+      updateHeaderAndSidebarAccountUI();
+      return;
+    }
+
+    $("userAuthCard").classList.add("hidden");
+    $("userDashboardView").classList.remove("hidden");
+    $("uDashWelcome").textContent = `خوش آمدید، ${currentUser.full_name}`;
+    $("uDashGradeBadge").textContent = currentUser.grade || "دانش‌آموز مثلب";
+    $("uDashPhoneLine").textContent = `شماره موبایل ثبت‌شده: ${toFaDigits(currentUser.phone)}`;
+
+    $("uProfName").value = currentUser.full_name || "";
+    $("uProfGrade").value = currentUser.grade || "دوازدهم تجربی";
+
+    $("uStatCourses").textContent = toFaDigits(userEnrollments.length);
+    $("uStatExams").textContent = toFaDigits(userExamHistory.length);
+    $("uStatOrders").textContent = toFaDigits(userOrders.length);
+    if (userExamHistory.length) {
+      const avg = Math.round(
+        userExamHistory.reduce((acc, s) => acc + Number(s.estimated_taraz || 0), 0) / userExamHistory.length
+      );
+      $("uStatAvgTaraz").textContent = toFaDigits(avg);
+    } else {
+      $("uStatAvgTaraz").textContent = "—";
+    }
+
+    // 1) My Courses & Auto-Issued Access Codes
+    const eGrid = $("userEnrollmentsGrid");
+    if (!userEnrollments.length) {
+      eGrid.innerHTML = `<div class="empty-state">
+        <svg class="ic ic-lg"><use href="#i-video"/></svg>
+        <strong>هنوز در دوره‌ای ثبت‌نام نکرده‌اید</strong>
+        <span>از صفحه اصلی می‌توانید در دوره‌های رایگان ثبت‌نام کنید یا دوره ویژه تهیه کنید.</span>
+        <div class="mt-12"><button class="btn sm" data-tab="home">مشاهده دوره‌های مثلب</button></div>
+      </div>`;
+    } else {
+      eGrid.innerHTML = userEnrollments
+        .map((e) => {
+          const expStr = e.expires_at ? new Date(e.expires_at * 1000).toLocaleDateString("fa-IR") : "نامحدود";
+          return `
+            <article class="course-card">
+              <div class="course-cover theme-${esc(e.cover_theme || "blue")}">
+                <div class="course-cover-top">
+                  <span class="cover-topic">${esc(e.course_topic)}</span>
+                  <span class="cover-status open">${e.revoked ? "مسدود" : "فعال"}</span>
+                </div>
+                <div class="cover-math-mark tnum">
+                  <span>اعتبار تا ${expStr}</span>
+                  <span>•</span>
+                  <span>دستگاه: ${toFaDigits(e.active_devices)}/${toFaDigits(e.max_devices)}</span>
+                </div>
+              </div>
+              <div class="course-body">
+                <h3>${esc(e.course_title)}</h3>
+                <div class="enrollment-code-box">
+                  <code>${esc(e.access_code_plain || "—")}</code>
+                  <button class="btn secondary sm" data-action="copy-text" data-copy="${esc(e.access_code_plain || "")}">کپی کد</button>
+                </div>
+                <button class="btn full" data-action="activate-and-watch" data-code="${esc(e.access_code_plain || "")}">
+                  <svg class="ic ic-sm"><use href="#i-video"/></svg>
+                  <span>فعال‌سازی و ورود به کلاس‌های دوره</span>
+                </button>
+              </div>
+            </article>`;
+        })
+        .join("");
+    }
+
+    // 2) Exam History Table
+    const exBox = $("userExamHistoryTable");
+    exBox.innerHTML = userExamHistory.length
+      ? `<table><thead><tr><th>عنوان آزمون</th><th>درصد</th><th>تراز</th><th>صحیح / غلط / نزده</th><th>تاریخ</th></tr></thead><tbody>
+          ${userExamHistory
+            .map(
+              (s) => `<tr>
+                <td><strong>${esc(s.exam_title || "آزمون مثلب")}</strong></td>
+                <td class="tnum"><strong>${toFaDigits(Number(s.percentage))}%</strong></td>
+                <td class="tnum">${toFaDigits(Number(s.estimated_taraz))}</td>
+                <td class="tnum">${toFaDigits(s.correct_count)} / ${toFaDigits(s.wrong_count)} / ${toFaDigits(s.blank_count)}</td>
+                <td>${esc(new Date(s.created_at).toLocaleDateString("fa-IR"))}</td>
+              </tr>`
+            )
+            .join("")}</tbody></table>`
+      : '<p class="card-sub">هنوز در آزمونی شرکت نکرده‌اید؛ پس از شرکت در هر آزمون کارنامه شما اینجا ثبت می‌شود.</p>';
+
+    // 3) Orders & Receipts Table
+    const ordBox = $("userOrdersTable");
+    const statusMap = {
+      paid: { txt: "پرداخت موفق", cls: "ok" },
+      pending_review: { txt: "در انتظار تایید فیش", cls: "warn" },
+      pending: { txt: "ناتمام / در انتظار درگاه", cls: "neutral" },
+      failed: { txt: "ناموفق", cls: "bad" },
+      rejected: { txt: "رد شده", cls: "bad" },
+    };
+    ordBox.innerHTML = userOrders.length
+      ? `<table><thead><tr><th>کد سفارش</th><th>دوره</th><th>مبلغ</th><th>روش</th><th>وضعیت</th><th>کد اشتراک / پیگیری</th></tr></thead><tbody>
+          ${userOrders
+            .map((o) => {
+              const st = statusMap[o.status] || { txt: o.status, cls: "neutral" };
+              return `<tr>
+                <td><code>${esc(o.order_code)}</code></td>
+                <td><strong>${esc(o.course_title || "")}</strong></td>
+                <td class="tnum">${formatToman(o.amount_toman)}</td>
+                <td>${esc(o.gateway)}</td>
+                <td><span class="badge ${st.cls}">${st.txt}</span></td>
+                <td>${o.issued_code_plain ? `<code>${esc(o.issued_code_plain)}</code>` : esc(o.gateway_ref_id || o.receipt_note || "—")}</td>
+              </tr>`;
+            })
+            .join("")}</tbody></table>`
+      : '<p class="card-sub">هنوز سفارشی ثبت نشده است.</p>';
+
+    updateHeaderAndSidebarAccountUI();
+  }
+
+  async function refreshUserAccount() {
+    try {
+      const data = await apiFetch("/api/account/me");
+      if (data.authenticated && data.user) {
+        currentUser = data.user;
+        userEnrollments = data.enrollments || [];
+        userOrders = data.orders || [];
+        userExamHistory = data.exam_history || [];
+      } else {
+        currentUser = null;
+        userEnrollments = [];
+        userOrders = [];
+        userExamHistory = [];
+      }
+      renderUserDashboard();
+      renderCoursesStorefront(coursesCache);
+    } catch {}
+  }
+
+  async function doUserLogin(e) {
+    e.preventDefault();
+    const msg = $("userAuthMsg");
+    msg.innerHTML = "";
+    try {
+      await apiFetch("/api/account/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: $("uLoginPhone").value.trim(),
+          password: $("uLoginPass").value,
+        }),
+      });
+      $("uLoginPass").value = "";
+      await refreshUserAccount();
+      if (pendingCheckoutCourseId) {
+        const cid = pendingCheckoutCourseId;
+        pendingCheckoutCourseId = null;
+        showTab("home");
+        openCheckoutModal(cid);
+      }
+    } catch (err) {
+      msg.innerHTML = `<div class="msg err">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function doUserRegister(e) {
+    e.preventDefault();
+    const msg = $("userAuthMsg");
+    msg.innerHTML = "";
+    try {
+      await apiFetch("/api/account/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: $("uRegName").value.trim(),
+          phone: $("uRegPhone").value.trim(),
+          grade: $("uRegGrade").value,
+          password: $("uRegPass").value,
+        }),
+      });
+      $("uRegPass").value = "";
+      await refreshUserAccount();
+      if (pendingCheckoutCourseId) {
+        const cid = pendingCheckoutCourseId;
+        pendingCheckoutCourseId = null;
+        showTab("home");
+        openCheckoutModal(cid);
+      }
+    } catch (err) {
+      msg.innerHTML = `<div class="msg err">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function doUserLogout() {
+    try { await apiFetch("/api/account/logout", { method: "POST" }); } catch {}
+    currentUser = null;
+    userEnrollments = [];
+    userOrders = [];
+    userExamHistory = [];
+    renderUserDashboard();
+    renderCoursesStorefront(coursesCache);
+  }
+
+  async function doUserProfileUpdate(e) {
+    e.preventDefault();
+    const msg = $("userProfileMsg");
+    msg.innerHTML = "";
+    try {
+      await apiFetch("/api/account/profile", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: $("uProfName").value.trim(),
+          grade: $("uProfGrade").value,
+          current_password: $("uProfCurPass").value || undefined,
+          new_password: $("uProfNewPass").value || undefined,
+        }),
+      });
+      $("uProfCurPass").value = "";
+      $("uProfNewPass").value = "";
+      msg.innerHTML = '<div class="msg ok">اطلاعات پروفایل با موفقیت ذخیره شد.</div>';
+      refreshUserAccount();
+    } catch (err) {
+      msg.innerHTML = `<div class="msg err">${esc(err.message)}</div>`;
+    }
+  }
+
+  // ==================== ADMIN: COURSES, ORDERS, GATEWAYS & STUDENTS ====================
+  async function loadAdminCourses() {
+    const box = $("adminCoursesTable");
+    const sel = $("grantCourseSelect");
+    if (!box) return;
+    try {
+      const data = await apiFetch("/api/admin/courses");
+      const list = data.courses || [];
+      if (sel) {
+        sel.innerHTML = list.length
+          ? list.map((c) => `<option value="${esc(c.id)}">${esc(c.title)} (${c.is_paid ? formatToman(c.effective_price_toman) : "رایگان"})</option>`).join("")
+          : '<option value="">ابتدا دوره بسازید</option>';
+      }
+      if (!list.length) {
+        box.innerHTML = '<p class="card-sub">هنوز دوره‌ای ساخته نشده است.</p>';
+        return;
+      }
+      box.innerHTML = `
+        <table>
+          <thead><tr><th>عنوان دوره</th><th>مبحث / اسکوپ</th><th>نوع و قیمت</th><th>دانش‌آموزان</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+          <tbody>
+            ${list
+              .map(
+                (c) => `<tr>
+                  <td><strong>${esc(c.title)}</strong></td>
+                  <td>${esc(c.topic)} / <code>${esc(c.access_scope)}</code></td>
+                  <td class="tnum">${c.is_paid ? `<span class="badge warn">${formatToman(c.effective_price_toman)}</span>` : '<span class="badge ok">رایگان</span>'}</td>
+                  <td class="tnum">${toFaDigits(c.enrolled_count)} نفر</td>
+                  <td><span class="badge ${c.status === "published" ? "ok" : "neutral"}">${c.status === "published" ? "منتشرشده" : "پیش‌نویس"}</span></td>
+                  <td>
+                    <div class="btn-group">
+                      <button class="btn secondary sm" data-action="toggle-course-status" data-id="${esc(c.id)}" data-cur="${esc(c.status)}">${c.status === "published" ? "مخفی کن" : "انتشار"}</button>
+                      <button class="btn danger sm" data-action="delete-course" data-id="${esc(c.id)}">حذف</button>
+                    </div>
+                  </td>
+                </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>`;
+    } catch (e) {
+      box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function createAdminCourse() {
+    const msg = $("courseCreateMsg");
+    msg.innerHTML = "";
+    try {
+      const isPaid = $("cType").value === "paid";
+      await apiFetch("/api/admin/courses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: $("cTitle").value.trim(),
+          topic: $("cTopic").value.trim() || "ریاضی کنکور",
+          is_paid: isPaid,
+          price_toman: isPaid ? Number($("cPrice").value || 0) : 0,
+          discount_price_toman: isPaid ? Number($("cDiscount").value || 0) : 0,
+          valid_days: Number($("cDays").value || 180),
+          max_devices: Number($("cDevices").value || 2),
+          access_scope: $("cScope").value.trim() || "*",
+          cover_theme: $("cTheme").value,
+          description: $("cDesc").value.trim(),
+          syllabus: $("cSyllabus").value.trim(),
+          status: "published",
+        }),
+      });
+      msg.innerHTML = '<div class="msg ok">دوره با موفقیت ساخته شد و در صفحه اصلی منتشر گردید!</div>';
+      $("cTitle").value = "";
+      $("cDesc").value = "";
+      $("cSyllabus").value = "";
+      loadAdminCourses();
+      apiFetch("/api/courses").then((d) => renderCoursesStorefront(d.courses || [])).catch(() => {});
+    } catch (e) {
+      msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function toggleCourseStatus(id, curStatus) {
+    const next = curStatus === "published" ? "draft" : "published";
+    await apiFetch(`/api/admin/courses/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: next }),
+    });
+    loadAdminCourses();
+    apiFetch("/api/courses").then((d) => renderCoursesStorefront(d.courses || [])).catch(() => {});
+  }
+
+  async function deleteAdminCourse(id) {
+    if (!confirm("این دوره از صفحه اصلی حذف شود؟")) return;
+    await apiFetch(`/api/admin/courses/${encodeURIComponent(id)}`, { method: "DELETE" });
+    loadAdminCourses();
+    apiFetch("/api/courses").then((d) => renderCoursesStorefront(d.courses || [])).catch(() => {});
+  }
+
+  async function grantCourseManual() {
+    const msg = $("grantCourseMsg");
+    msg.innerHTML = "";
+    try {
+      const res = await apiFetch("/api/admin/students/grant-course", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: $("grantPhone").value.trim(),
+          course_id: $("grantCourseSelect").value,
+        }),
+      });
+      msg.innerHTML = `<div class="msg ok">دوره «${esc(res.course_title)}» برای ${esc(res.student_name)} فعال شد! کد اشتراک: <code>${esc(res.access_code)}</code></div>`;
+      $("grantPhone").value = "";
+      loadAdminCourses();
+      loadAccessCodes();
+    } catch (e) {
+      msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function loadAdminOrders() {
+    const box = $("adminOrdersTable");
+    if (!box) return;
+    try {
+      const data = await apiFetch("/api/admin/orders");
+      const rows = data.orders || [];
+      if (!rows.length) {
+        box.innerHTML = '<p class="card-sub">هنوز سفارشی ثبت نشده است.</p>';
+        return;
+      }
+      box.innerHTML = `
+        <table>
+          <thead><tr><th>سفارش</th><th>دانش‌آموز / موبایل</th><th>دوره و مبلغ</th><th>درگاه / فیش</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+          <tbody>
+            ${rows
+              .map(
+                (o) => `<tr>
+                  <td><code>${esc(o.order_code)}</code></td>
+                  <td><strong>${esc(o.student_name)}</strong><div class="card-sub tnum">${toFaDigits(o.student_phone)}</div></td>
+                  <td>${esc(o.course_title || "")}<div class="card-sub tnum">${formatToman(o.amount_toman)}</div></td>
+                  <td>
+                    <span class="badge neutral">${esc(o.gateway)}</span>
+                    ${o.receipt_note ? `<div class="card-sub">${esc(o.receipt_note)}</div>` : ""}
+                    ${o.receipt_url ? `<div><a href="${esc(safeHref(o.receipt_url))}" target="_blank" rel="noopener noreferrer">مشاهده تصویر فیش</a></div>` : ""}
+                  </td>
+                  <td>
+                    <span class="badge ${o.status === "paid" ? "ok" : o.status === "pending_review" ? "warn" : "bad"}">${esc(o.status)}</span>
+                    ${o.issued_code_plain ? `<div><code>${esc(o.issued_code_plain)}</code></div>` : ""}
+                  </td>
+                  <td>
+                    ${
+                      o.status !== "paid"
+                        ? `<div class="btn-group">
+                             <button class="btn sm" data-action="approve-order" data-id="${esc(o.id)}">تایید و صدور کد</button>
+                             <button class="btn danger sm" data-action="reject-order" data-id="${esc(o.id)}">رد</button>
+                           </div>`
+                        : `<small class="st-ok">تکمیل شده</small>`
+                    }
+                  </td>
+                </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>`;
+    } catch (e) {
+      box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function handleOrderAction(id, action) {
+    if (action === "approve" && !confirm("پرداخت تایید شود و کد اشتراک خودکار برای دانش‌آموز صادر گردد؟")) return;
+    if (action === "reject" && !confirm("این سفارش رد شود؟")) return;
+    try {
+      const res = await apiFetch(`/api/admin/orders/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+      if (action === "approve") {
+        alert(`تایید شد! کد اشتراک صادرشده: ${res.issued_code_plain}`);
+      }
+      loadAdminOrders();
+      loadAdminCourses();
+      loadAccessCodes();
+    } catch (e) {
+      alert(e.message);
+    }
+  }
+
+  async function loadAdminStudents() {
+    const box = $("adminStudentsTable");
+    if (!box) return;
+    try {
+      const data = await apiFetch("/api/admin/students");
+      const rows = data.students || [];
+      box.innerHTML = rows.length
+        ? `<table><thead><tr><th>نام و نام خانوادگی</th><th>موبایل</th><th>پایه</th><th>دوره‌های فعال</th><th>تاریخ عضویت</th></tr></thead><tbody>
+            ${rows
+              .map(
+                (u) => `<tr>
+                  <td><strong>${esc(u.full_name)}</strong></td>
+                  <td class="tnum"><code>${esc(u.phone)}</code></td>
+                  <td>${esc(u.grade)}</td>
+                  <td class="tnum">${toFaDigits(u.courses_count)} دوره</td>
+                  <td>${esc(new Date(u.created_at).toLocaleDateString("fa-IR"))}</td>
+                </tr>`
+              )
+              .join("")}</tbody></table>`
+        : '<p class="card-sub">هنوز دانش‌آموزی ثبت‌نام نکرده است.</p>';
+    } catch (e) {
+      box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function loadAdminPaymentSettings() {
+    try {
+      const data = await apiFetch("/api/admin/payment-settings");
+      const s = data.settings || {};
+      const sec = data.secrets_status || {};
+      $("psZpEnabled").checked = Boolean(s.zarinpal_enabled);
+      $("psZpSandbox").checked = Boolean(s.zarinpal_sandbox);
+      $("psZbEnabled").checked = Boolean(s.zibal_enabled);
+      $("psZbSandbox").checked = Boolean(s.zibal_sandbox);
+      $("psPpEnabled").checked = Boolean(s.payping_enabled);
+      $("psCardEnabled").checked = Boolean(s.card_to_card_enabled);
+      $("psCardNumber").value = s.card_number || "";
+      $("psCardHolder").value = s.card_holder || "";
+      $("psCardBank").value = s.card_bank || "";
+      $("psCardInst").value = s.card_instructions || "";
+
+      $("paySettingsStatus").innerHTML = `
+        <div class="btn-group">
+          <span class="badge ${sec.zarinpal_merchant_set ? "ok" : "neutral"}">کلید زرین‌پال: ${sec.zarinpal_merchant_set ? "متصل" : "تنظیم نشده"}</span>
+          <span class="badge ${sec.zibal_merchant_set ? "ok" : "neutral"}">کلید زیبال: ${sec.zibal_merchant_set ? "متصل" : "تنظیم نشده"}</span>
+          <span class="badge ${sec.payping_token_set ? "ok" : "neutral"}">توکن پی‌پینگ: ${sec.payping_token_set ? "متصل" : "تنظیم نشده"}</span>
+          <span class="badge ${sec.proxy_set ? "ok" : "neutral"}">پراکسی IP ایران: ${sec.proxy_set ? "فعال" : "خاموش"}</span>
+        </div>`;
+    } catch {}
+  }
+
+  async function saveAdminPaymentSettings() {
+    const msg = $("paySettingsMsg");
+    msg.innerHTML = "";
+    try {
+      const res = await apiFetch("/api/admin/payment-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          zarinpal_enabled: $("psZpEnabled").checked,
+          zarinpal_sandbox: $("psZpSandbox").checked,
+          zibal_enabled: $("psZbEnabled").checked,
+          zibal_sandbox: $("psZbSandbox").checked,
+          payping_enabled: $("psPpEnabled").checked,
+          card_to_card_enabled: $("psCardEnabled").checked,
+          card_number: $("psCardNumber").value.trim(),
+          card_holder: $("psCardHolder").value.trim(),
+          card_bank: $("psCardBank").value.trim(),
+          card_instructions: $("psCardInst").value.trim(),
+        }),
+      });
+      msg.innerHTML = `<div class="msg ok">تنظیمات درگاه ذخیره شد! درگاه‌های فعال فعلی: ${(res.active_gateways || []).map((g) => g.label).join("، ") || "هیچکدام"}</div>`;
+      apiFetch("/api/courses").then((d) => {
+        if (d.payment_config) paymentConfig = d.payment_config;
+      }).catch(() => {});
+    } catch (e) {
+      msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
   // ---- GLOBAL EVENT DELEGATION (STRICT CSP: ZERO INLINE JS) ----
   document.addEventListener("click", (e) => {
     const adminSecBtn = e.target.closest("[data-admin-sec]");
     if (adminSecBtn) return showAdminSection(adminSecBtn.dataset.adminSec);
+
+    const userSecBtn = e.target.closest("[data-user-sec]");
+    if (userSecBtn) return showUserSection(userSecBtn.dataset.userSec);
 
     const btn = e.target.closest("[data-action], [data-tab]");
     if (!btn) return;
@@ -1742,6 +2645,49 @@
       case "refresh-access-codes": return loadAccessCodes();
       case "revoke-code": return revokeAccessCode(btn.dataset.id);
       case "reset-code-devices": return resetCodeDevices(btn.dataset.id);
+      case "filter-course-price":
+        coursePriceFilter = btn.dataset.price || "all";
+        document.querySelectorAll("#coursePriceFilterPills .pill").forEach((p) => {
+          p.classList.toggle("active", p.dataset.price === coursePriceFilter);
+        });
+        return renderCoursesStorefront(coursesCache);
+      case "open-checkout": return openCheckoutModal(btn.dataset.id);
+      case "close-checkout": return closeCheckoutModal();
+      case "checkout-need-login":
+        pendingCheckoutCourseId = activeCheckoutCourse ? activeCheckoutCourse.id : null;
+        closeCheckoutModal();
+        showTab("account");
+        switchAuthMode("register");
+        return;
+      case "pick-gateway":
+        selectedGatewayId = btn.dataset.gw || "";
+        return renderCheckoutBody();
+      case "confirm-free-enroll": return confirmFreeEnroll();
+      case "confirm-paid-checkout": return confirmPaidCheckout();
+      case "go-my-courses":
+        showTab("account");
+        return showUserSection("courses");
+      case "switch-auth-mode": return switchAuthMode(btn.dataset.mode || "login");
+      case "user-refresh": return refreshUserAccount();
+      case "user-logout": return doUserLogout();
+      case "copy-text": return copyText(btn.dataset.copy || "", btn);
+      case "activate-and-watch":
+        return unlockCodeAutomatically(btn.dataset.code || "").then((ok) => {
+          if (ok) showTab("lessons");
+        });
+      case "dismiss-payment-result":
+        if ($("paymentResultCard")) $("paymentResultCard").classList.add("hidden");
+        return;
+      case "create-course": return createAdminCourse();
+      case "refresh-admin-courses": return loadAdminCourses();
+      case "toggle-course-status": return toggleCourseStatus(btn.dataset.id, btn.dataset.cur);
+      case "delete-course": return deleteAdminCourse(btn.dataset.id);
+      case "grant-course": return grantCourseManual();
+      case "refresh-admin-orders": return loadAdminOrders();
+      case "approve-order": return handleOrderAction(btn.dataset.id, "approve");
+      case "reject-order": return handleOrderAction(btn.dataset.id, "reject");
+      case "refresh-admin-students": return loadAdminStudents();
+      case "save-payment-settings": return saveAdminPaymentSettings();
     }
   });
 
@@ -1757,6 +2703,8 @@
 
   window.addEventListener("online", () => {
     updateOfflineIndicator();
+    refreshUserAccount();
+    handlePaymentResultHash();
     flushPendingQueue();
   });
   window.addEventListener("offline", updateOfflineIndicator);
@@ -1781,6 +2729,15 @@
 
     $("adminLoginForm").addEventListener("submit", doOwnerLogin);
     $("studentUnlockForm").addEventListener("submit", handleStudentUnlock);
+    $("userLoginForm").addEventListener("submit", doUserLogin);
+    $("userRegisterForm").addEventListener("submit", doUserRegister);
+    $("userProfileForm").addEventListener("submit", doUserProfileUpdate);
+    if ($("courseSearchInput")) {
+      $("courseSearchInput").addEventListener("input", (e) => {
+        courseSearchQuery = e.target.value || "";
+        renderCoursesStorefront(coursesCache);
+      });
+    }
     $("studentName").addEventListener("input", saveDraft);
     $("eQuestions").addEventListener("input", previewExamJson);
 
@@ -1821,6 +2778,8 @@
     try {
       const cached = JSON.parse(localStorage.getItem(BOOT_CACHE_KEY) || "null");
       if (cached) {
+        if (cached.payment_config) paymentConfig = cached.payment_config;
+        renderCoursesStorefront(cached.courses || []);
         renderExamsList(cached.exams);
         vaultVideosCache = cached.vault_videos || [];
         lessonsCache = cached.lessons || [];
@@ -1837,6 +2796,8 @@
     // 3) Single parallel Edge-cached /api/bootstrap + silent student session check
     apiFetch("/api/bootstrap")
       .then((boot) => {
+        if (boot.payment_config) paymentConfig = boot.payment_config;
+        renderCoursesStorefront(boot.courses || []);
         renderExamsList(boot.exams);
         vaultVideosCache = boot.vault_videos || [];
         lessonsCache = boot.lessons || [];
@@ -1850,6 +2811,8 @@
           localStorage.setItem(
             BOOT_CACHE_KEY,
             JSON.stringify({
+              courses: boot.courses || [],
+              payment_config: boot.payment_config || { gateways: [], card_to_card: null },
               exams: boot.exams || [],
               lessons: boot.lessons || [],
               vault_videos: boot.vault_videos || [],

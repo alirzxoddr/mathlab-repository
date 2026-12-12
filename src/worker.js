@@ -74,6 +74,27 @@ import {
   TG_MAX_CHUNK_BYTES,
   uploadBlobToTelegram,
 } from "./telegram.js";
+import {
+  buildClearUserCookie,
+  buildUserCookie,
+  createUserSessionToken,
+  hashUserPassword,
+  isValidIranPhone,
+  normalizeIranPhone,
+  verifyUserPassword,
+  verifyUserSession,
+} from "./accounts.js";
+import {
+  fulfillPaidOrder,
+  getPaymentSettings,
+  grantCourseToStudent,
+  requestPaypingPayment,
+  requestZarinpalPayment,
+  requestZibalPayment,
+  verifyPaypingPayment,
+  verifyZarinpalPayment,
+  verifyZibalPayment,
+} from "./payments.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -214,6 +235,74 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_access_codes_active ON access_codes (revoked, expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_license_devices_lic ON license_devices (license_id)`,
   `CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS student_accounts (
+    id TEXT PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    phone TEXT UNIQUE NOT NULL,
+    grade TEXT NOT NULL DEFAULT 'دوازدهم تجربی',
+    password_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    last_login_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS courses (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT 'ریاضی کنکور',
+    description TEXT NOT NULL DEFAULT '',
+    syllabus_json TEXT NOT NULL DEFAULT '[]',
+    is_paid INTEGER NOT NULL DEFAULT 0,
+    price_toman INTEGER NOT NULL DEFAULT 0,
+    discount_price_toman INTEGER NOT NULL DEFAULT 0,
+    valid_days INTEGER NOT NULL DEFAULT 180,
+    max_devices INTEGER NOT NULL DEFAULT 2,
+    access_scope TEXT NOT NULL DEFAULT '*',
+    cover_theme TEXT NOT NULL DEFAULT 'blue',
+    featured INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'published',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS payment_orders (
+    id TEXT PRIMARY KEY,
+    order_code TEXT UNIQUE NOT NULL,
+    user_id TEXT NOT NULL,
+    course_id TEXT NOT NULL,
+    student_name TEXT NOT NULL,
+    student_phone TEXT NOT NULL,
+    amount_toman INTEGER NOT NULL DEFAULT 0,
+    gateway TEXT NOT NULL,
+    gateway_authority TEXT NOT NULL DEFAULT '',
+    gateway_ref_id TEXT NOT NULL DEFAULT '',
+    receipt_note TEXT NOT NULL DEFAULT '',
+    receipt_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    issued_code_id TEXT NOT NULL DEFAULT '',
+    issued_code_plain TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    paid_at TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS student_enrollments (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    course_id TEXT NOT NULL,
+    order_id TEXT,
+    access_code_id TEXT,
+    access_code_plain TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE(user_id, course_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS site_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_courses_status_created ON courses (status, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_user_created ON payment_orders (user_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_auth ON payment_orders (gateway_authority)`,
+  `CREATE INDEX IF NOT EXISTS idx_enroll_user ON student_enrollments (user_id, status)`,
 ];
 
 let schemaReady = false;
@@ -222,6 +311,9 @@ async function ensureSchema(env) {
   if (schemaReady || !env.DB) return;
   try {
     await env.DB.batch(SCHEMA_STATEMENTS.map((sql) => env.DB.prepare(sql)));
+    try {
+      await env.DB.prepare("ALTER TABLE submissions ADD COLUMN user_id TEXT").run();
+    } catch {}
     schemaReady = true;
   } catch (err) {
     console.error("Schema bootstrap error:", err);
@@ -282,6 +374,33 @@ function mapExamRow(row, stripAnswers = true) {
     negative_marking: Boolean(row.negative_marking),
     tags: safeJsonParse(row.tags_json, []),
     questions: formattedQuestions,
+    created_at: row.created_at,
+  };
+}
+
+
+function mapCourseRow(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    topic: row.topic || "ریاضی کنکور",
+    description: row.description || "",
+    syllabus: safeJsonParse(row.syllabus_json, []),
+    is_paid: Boolean(Number(row.is_paid)),
+    price_toman: Number(row.price_toman || 0),
+    discount_price_toman: Number(row.discount_price_toman || 0),
+    effective_price_toman:
+      Number(row.is_paid) === 1
+        ? Number(row.discount_price_toman || 0) > 0 && Number(row.discount_price_toman) < Number(row.price_toman)
+          ? Number(row.discount_price_toman)
+          : Number(row.price_toman || 0)
+        : 0,
+    valid_days: Number(row.valid_days || 180),
+    max_devices: Number(row.max_devices || 2),
+    access_scope: row.access_scope || row.topic || "*",
+    cover_theme: row.cover_theme || "blue",
+    featured: Boolean(Number(row.featured ?? 1)),
+    status: row.status || "published",
     created_at: row.created_at,
   };
 }
@@ -407,7 +526,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v7-telegram-vault",
+          engine: "mathlab-enterprise-v8-academy-commerce",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -433,7 +552,15 @@ export default {
     }
 
     const isWriteOrAdmin =
-      method !== "GET" || pathname.startsWith("/api/admin") || pathname.startsWith("/api/auth") || pathname.startsWith("/api/storage") || pathname.startsWith("/api/vault") || pathname.startsWith("/api/student") || pathname === "/api/submissions";
+      method !== "GET" ||
+      pathname.startsWith("/api/admin") ||
+      pathname.startsWith("/api/auth") ||
+      pathname.startsWith("/api/account") ||
+      pathname.startsWith("/api/payments") ||
+      pathname.startsWith("/api/storage") ||
+      pathname.startsWith("/api/vault") ||
+      pathname.startsWith("/api/student") ||
+      pathname === "/api/submissions";
     const { db, getBookmark } = openDbSession(env, request, isWriteOrAdmin);
     const ipHash = await hashIp(clientIp, env);
 
@@ -688,7 +815,7 @@ export default {
           return cloned;
         }
 
-        const [exRes, lsRes, vvRes] = await db.batch([
+        const [exRes, lsRes, vvRes, coRes] = await db.batch([
           db.prepare("SELECT * FROM exams ORDER BY created_at DESC LIMIT 100"),
           db.prepare("SELECT * FROM lessons ORDER BY created_at DESC LIMIT 200"),
           db.prepare(
@@ -696,10 +823,13 @@ export default {
                     duration_seconds, access_tier, created_at
              FROM video_vault WHERE status = 'ready' ORDER BY created_at DESC LIMIT 200`
           ),
+          db.prepare("SELECT * FROM courses WHERE status = 'published' ORDER BY featured DESC, created_at DESC LIMIT 100"),
         ]);
 
+        const payInfo = await getPaymentSettings(db, env);
         const exams = (exRes.results || []).map((r) => mapExamRow(r, true));
         const lessons = (lsRes.results || []).map(mapLessonRow);
+        const courses = (coRes.results || []).map(mapCourseRow);
         const vaultVideos = (vvRes.results || []).map((v) => ({
           id: v.id,
           title: v.title,
@@ -720,6 +850,8 @@ export default {
             {
               exams,
               lessons,
+              courses,
+              payment_config: payInfo.publicConfig,
               vault_videos: vaultVideos,
               turnstile_enabled: Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY),
               turnstile_site_key: (env.TURNSTILE_SITE_KEY || "").trim() || null,
@@ -939,15 +1071,16 @@ export default {
         ).slice(0, 140);
         const subId = crypto.randomUUID();
         const now = new Date().toISOString();
+        const loggedUser = await verifyUserSession(request, env, db);
 
         const batchResults = await db.batch([
           db
             .prepare(
               `INSERT INTO submissions (
-                id, idempotency_key, exam_id, student_name, student_id, answers_json,
+                id, idempotency_key, exam_id, student_name, student_id, user_id, answers_json,
                 correct_count, wrong_count, blank_count, percentage, estimated_taraz,
                 topic_breakdown_json, elapsed_seconds, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(idempotency_key) DO NOTHING`
             )
             .bind(
@@ -955,7 +1088,8 @@ export default {
               idempotencyKey,
               examId,
               studentName,
-              body.student_id ? String(body.student_id).slice(0, 64) : null,
+              body.student_id ? String(body.student_id).slice(0, 64) : loggedUser ? loggedUser.phone : null,
+              loggedUser ? loggedUser.id : null,
               JSON.stringify(answers),
               correct,
               wrong,
@@ -2573,6 +2707,800 @@ export default {
         return new Response(streamRes.body, { status: streamRes.status, headers: h });
       }
 
+      // ==================== FULL STUDENT ACCOUNT PORTAL (v8.0) ====================
+      if (pathname === "/api/account/register" && method === "POST") {
+        const rl = await checkRateLimit(db, `ureg:${ipHash}`, 8, 600, 600);
+        if (!rl.allowed) {
+          return reply({ detail: "تعداد تلاش‌های ثبت‌نام بیش از حد مجاز است؛ چند دقیقه بعد تلاش کنید." }, 429);
+        }
+        const body = await readJsonWithLimit(request, 16384);
+        const fullName = String(body.full_name || "").trim().slice(0, 100);
+        const phone = normalizeIranPhone(body.phone);
+        const grade = String(body.grade || "دوازدهم تجربی").trim().slice(0, 60);
+        const password = String(body.password || "");
+
+        if (fullName.length < 3) return reply({ detail: "نام و نام خانوادگی باید حداقل ۳ حرف باشد." }, 400);
+        if (!isValidIranPhone(phone)) return reply({ detail: "شماره موبایل معتبر وارد کنید (مثلاً 09123456789)." }, 400);
+        if (password.length < 6 || password.length > 100) {
+          return reply({ detail: "رمز عبور باید حداقل ۶ کاراکتر باشد." }, 400);
+        }
+
+        const exists = await db.prepare("SELECT id FROM student_accounts WHERE phone = ?").bind(phone).first();
+        if (exists) {
+          return reply({ detail: "این شماره موبایل قبلاً ثبت‌نام کرده است؛ لطفاً از تب ورود وارد شوید." }, 409);
+        }
+
+        const { salt, hash } = await hashUserPassword(password);
+        const uid = crypto.randomUUID();
+        const nowIso = new Date().toISOString();
+
+        await db
+          .prepare(
+            `INSERT INTO student_accounts (id, full_name, phone, grade, password_hash, salt, status, created_at, last_login_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+          )
+          .bind(uid, fullName, phone, grade, hash, salt, nowIso, nowIso)
+          .run();
+
+        const userObj = { id: uid, full_name: fullName, phone, grade, status: "active", created_at: nowIso };
+        const token = await createUserSessionToken(env, userObj);
+        ctx.waitUntil(
+          recordAudit(db, {
+            requestId,
+            actor: phone,
+            action: "student.register",
+            target: uid,
+            status: "success",
+            ipHash,
+            userAgent,
+          })
+        );
+        return withBookmark(
+          reply({ authenticated: true, user: userObj }, 201, {}, [buildUserCookie(token, isSecure)])
+        );
+      }
+
+      if (pathname === "/api/account/login" && method === "POST") {
+        const rl = await checkRateLimit(db, `ulogin:${ipHash}`, 10, 300, 600);
+        if (!rl.allowed) {
+          return reply({ detail: "تعداد تلاش‌های ورود بیش از حد مجاز است؛ کمی بعد دوباره تلاش کنید." }, 429);
+        }
+        const body = await readJsonWithLimit(request, 8192);
+        const phone = normalizeIranPhone(body.phone);
+        const password = String(body.password || "");
+        if (!isValidIranPhone(phone) || !password) {
+          return reply({ detail: "شماره موبایل یا رمز عبور نامعتبر است." }, 400);
+        }
+
+        const row = await db.prepare("SELECT * FROM student_accounts WHERE phone = ?").bind(phone).first();
+        if (!row || row.status !== "active") {
+          return reply({ detail: "حساب کاربری با این شماره موبایل یافت نشد یا غیرفعال است." }, 401);
+        }
+        const ok = await verifyUserPassword(password, row.salt, row.password_hash);
+        if (!ok) {
+          return reply({ detail: "شماره موبایل یا رمز عبور اشتباه است." }, 401);
+        }
+
+        await resetRateLimit(db, `ulogin:${ipHash}`);
+        await db
+          .prepare("UPDATE student_accounts SET last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+          .bind(row.id)
+          .run();
+
+        const userObj = {
+          id: row.id,
+          full_name: row.full_name,
+          phone: row.phone,
+          grade: row.grade,
+          status: row.status,
+          created_at: row.created_at,
+        };
+        const token = await createUserSessionToken(env, userObj);
+        return withBookmark(
+          reply({ authenticated: true, user: userObj }, 200, {}, [buildUserCookie(token, isSecure)])
+        );
+      }
+
+      if (pathname === "/api/account/logout" && method === "POST") {
+        return withBookmark(reply({ logged_out: true }, 200, {}, [buildClearUserCookie(isSecure)]));
+      }
+
+      if (pathname === "/api/account/me" && method === "GET") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ authenticated: false, user: null }, 200);
+
+        const [enrollRes, ordersRes, subsRes] = await db.batch([
+          db
+            .prepare(
+              `SELECT e.id, e.course_id, e.access_code_id, e.access_code_plain, e.expires_at, e.status, e.created_at,
+                      c.title AS course_title, c.topic AS course_topic, c.is_paid, c.cover_theme, c.access_scope,
+                      a.revoked AS code_revoked, a.max_devices,
+                      (SELECT COUNT(*) FROM license_devices d WHERE d.license_id = e.access_code_id) AS active_devices
+               FROM student_enrollments e
+               JOIN courses c ON c.id = e.course_id
+               LEFT JOIN access_codes a ON a.id = e.access_code_id
+               WHERE e.user_id = ?
+               ORDER BY e.created_at DESC`
+            )
+            .bind(user.id),
+          db
+            .prepare(
+              `SELECT o.*, c.title AS course_title
+               FROM payment_orders o
+               LEFT JOIN courses c ON c.id = o.course_id
+               WHERE o.user_id = ?
+               ORDER BY o.created_at DESC LIMIT 50`
+            )
+            .bind(user.id),
+          db
+            .prepare(
+              `SELECT s.id, s.exam_id, s.correct_count, s.wrong_count, s.blank_count,
+                      s.percentage, s.estimated_taraz, s.created_at, e.title AS exam_title
+               FROM submissions s
+               LEFT JOIN exams e ON e.id = s.exam_id
+               WHERE s.user_id = ? OR s.student_id = ?
+               ORDER BY s.created_at DESC LIMIT 50`
+            )
+            .bind(user.id, user.phone),
+        ]);
+
+        const enrollments = (enrollRes.results || []).map((e) => ({
+          id: e.id,
+          course_id: e.course_id,
+          course_title: e.course_title,
+          course_topic: e.course_topic,
+          is_paid: Boolean(Number(e.is_paid)),
+          cover_theme: e.cover_theme || "blue",
+          access_scope: e.access_scope || "*",
+          access_code_plain: e.access_code_plain,
+          expires_at: Number(e.expires_at || 0),
+          revoked: Boolean(Number(e.code_revoked || 0)),
+          active_devices: Number(e.active_devices || 0),
+          max_devices: Number(e.max_devices || 2),
+          status: e.status,
+          created_at: e.created_at,
+        }));
+
+        const orders = ordersRes.results || [];
+        const examHistory = subsRes.results || [];
+
+        return withBookmark(
+          reply({
+            authenticated: true,
+            user,
+            enrollments,
+            orders,
+            exam_history: examHistory,
+          })
+        );
+      }
+
+      if (pathname === "/api/account/profile" && method === "PUT") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "ابتدا وارد حساب کاربری خود شوید." }, 401);
+
+        const body = await readJsonWithLimit(request, 8192);
+        const fullName = String(body.full_name || user.full_name).trim().slice(0, 100);
+        const grade = String(body.grade || user.grade).trim().slice(0, 60);
+        if (fullName.length < 3) return reply({ detail: "نام و نام خانوادگی حداقل ۳ حرف باشد." }, 400);
+
+        if (body.new_password) {
+          const curPass = String(body.current_password || "");
+          const newPass = String(body.new_password || "");
+          if (newPass.length < 6) return reply({ detail: "رمز جدید باید حداقل ۶ کاراکتر باشد." }, 400);
+          const row = await db
+            .prepare("SELECT password_hash, salt FROM student_accounts WHERE id = ?")
+            .bind(user.id)
+            .first();
+          const ok = await verifyUserPassword(curPass, row.salt, row.password_hash);
+          if (!ok) return reply({ detail: "رمز عبور فعلی اشتباه است." }, 400);
+          const { salt, hash } = await hashUserPassword(newPass);
+          await db
+            .prepare("UPDATE student_accounts SET full_name = ?, grade = ?, password_hash = ?, salt = ? WHERE id = ?")
+            .bind(fullName, grade, hash, salt, user.id)
+            .run();
+        } else {
+          await db
+            .prepare("UPDATE student_accounts SET full_name = ?, grade = ? WHERE id = ?")
+            .bind(fullName, grade, user.id)
+            .run();
+        }
+
+        return withBookmark(reply({ updated: true, full_name: fullName, grade }));
+      }
+
+      // Upload payment receipt image (<= 5 MB) for Card-to-Card orders via Telegram Vault
+      if (pathname === "/api/account/upload-receipt" && method === "POST") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "ابتدا وارد حساب کاربری خود شوید." }, 401);
+        const tgCfg = getTelegramConfig(env);
+        if (!tgCfg.enabled) {
+          return reply({ detail: "آپلود تصویر فیش فعال نیست؛ کافی است کد پیگیری واریز را وارد کنید." }, 400);
+        }
+        const form = await request.formData();
+        const file = form.get("file");
+        if (!file || typeof file === "string") return reply({ detail: "تصویری انتخاب نشده است." }, 400);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (bytes.byteLength > 5 * 1024 * 1024) {
+          return reply({ detail: "حجم تصویر فیش نباید بیشتر از ۵ مگابایت باشد." }, 413);
+        }
+        const mediaId = crypto.randomUUID();
+        const tgRes = await uploadBlobToTelegram(
+          env,
+          bytes,
+          `receipt_${user.phone}_${Date.now()}.jpg`,
+          `فیش واریزی ${user.full_name} (${user.phone})`
+        );
+        const fileUrl = `${url.origin}/api/tg-file/${encodeURIComponent(mediaId)}`;
+        await db
+          .prepare(
+            `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url)
+             VALUES (?, ?, 'receipts', 'Telegram Encrypted Vault', 'telegram-private-channel', ?, ?, ?, ?)`
+          )
+          .bind(
+            mediaId,
+            file.name || "receipt.jpg",
+            `${tgRes.file_id}|${tgRes.token_index}|${tgRes.message_id}`,
+            tgRes.size_bytes,
+            file.type || "image/jpeg",
+            fileUrl
+          )
+          .run();
+        return withBookmark(reply({ receipt_url: fileUrl }));
+      }
+
+      // ==================== COURSES STOREFRONT & ENROLLMENT (FREE + PAID) ====================
+      if (pathname === "/api/courses" && method === "GET") {
+        const { results } = await db
+          .prepare("SELECT * FROM courses WHERE status = 'published' ORDER BY featured DESC, created_at DESC LIMIT 100")
+          .all();
+        const payInfo = await getPaymentSettings(db, env);
+        return withBookmark(
+          reply({
+            courses: (results || []).map(mapCourseRow),
+            payment_config: payInfo.publicConfig,
+          })
+        );
+      }
+
+      // 1-Click Free Course Enrollment (syncs straight into Student Panel + issues free access code!)
+      const freeEnrollMatch = pathname.match(/^\/api\/courses\/([^/]+)\/enroll-free$/);
+      if (freeEnrollMatch && method === "POST") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "برای ثبت‌نام در دوره رایگان ابتدا وارد حساب کاربری شوید." }, 401);
+        const courseId = decodeURIComponent(freeEnrollMatch[1]);
+        const course = await db
+          .prepare("SELECT * FROM courses WHERE id = ? AND status = 'published'")
+          .bind(courseId)
+          .first();
+        if (!course) return reply({ detail: "دوره مورد نظر یافت نشد." }, 404);
+        if (Number(course.is_paid) === 1 && Number(course.price_toman) > 0) {
+          return reply({ detail: "این دوره رایگان نیست؛ لطفاً از طریق صفحه خرید اقدام کنید." }, 400);
+        }
+
+        const grant = await grantCourseToStudent(db, env, { user, course, orderId: null });
+        return withBookmark(
+          reply({
+            enrolled: true,
+            course_id: course.id,
+            course_title: course.title,
+            access_code: grant.access_code_plain,
+            expires_at: grant.expires_at,
+          })
+        );
+      }
+
+      // ==================== PAYMENT CHECKOUT & GATEWAY CALLBACKS ====================
+      if (pathname === "/api/payments/checkout" && method === "POST") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "برای خرید دوره ابتدا وارد پنل کاربری خود شوید." }, 401);
+
+        const body = await readJsonWithLimit(request, 16384);
+        const courseId = String(body.course_id || "").trim();
+        const gateway = String(body.gateway || "").trim();
+        const receiptNote = String(body.receipt_note || "").trim().slice(0, 300);
+        const receiptUrl = body.receipt_url ? assertSafeHttpUrl(body.receipt_url, true) || "" : "";
+
+        const courseRow = await db
+          .prepare("SELECT * FROM courses WHERE id = ? AND status = 'published'")
+          .bind(courseId)
+          .first();
+        if (!courseRow) return reply({ detail: "دوره انتخابی پیدا نشد." }, 404);
+
+        const course = mapCourseRow(courseRow);
+        if (!course.is_paid || course.effective_price_toman <= 0) {
+          const grant = await grantCourseToStudent(db, env, { user, course: courseRow, orderId: null });
+          return withBookmark(
+            reply({
+              mode: "free",
+              enrolled: true,
+              access_code: grant.access_code_plain,
+            })
+          );
+        }
+
+        const payInfo = await getPaymentSettings(db, env);
+        const allowedGw = payInfo.publicConfig.gateways.find((g) => g.id === gateway);
+        if (!allowedGw) {
+          return reply({ detail: "درگاه پرداخت انتخاب‌شده فعال نیست." }, 400);
+        }
+
+        const orderId = crypto.randomUUID();
+        const orderCode = `ML-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+        const amountToman = course.effective_price_toman;
+
+        if (gateway === "card_to_card") {
+          if (receiptNote.length < 4 && !receiptUrl) {
+            return reply({ detail: "لطفاً کد پیگیری واریز (یا تصویر فیش) را وارد کنید." }, 400);
+          }
+          await db
+            .prepare(
+              `INSERT INTO payment_orders (
+                id, order_code, user_id, course_id, student_name, student_phone,
+                amount_toman, gateway, receipt_note, receipt_url, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'card_to_card', ?, ?, 'pending_review')`
+            )
+            .bind(
+              orderId,
+              orderCode,
+              user.id,
+              course.id,
+              user.full_name,
+              user.phone,
+              amountToman,
+              receiptNote,
+              receiptUrl
+            )
+            .run();
+
+          return withBookmark(
+            reply(
+              {
+                mode: "card_to_card",
+                order_code: orderCode,
+                status: "pending_review",
+                message:
+                  "فیش واریزی شما ثبت شد! پس از تایید مدرس در پنل مدیریت، کد اشتراک اختصاصی به‌صورت خودکار در بخش «دوره‌های من» ظاهر می‌شود.",
+              },
+              201
+            )
+          );
+        }
+
+        const callbackUrl = `${url.origin}/api/payments/callback/${encodeURIComponent(gateway)}?order=${encodeURIComponent(orderCode)}`;
+        const desc = `خرید دوره ${course.title} — ${user.full_name} (${orderCode})`;
+        let gwRes;
+
+        if (gateway === "zarinpal") {
+          gwRes = await requestZarinpalPayment(env, payInfo.secrets, {
+            amountToman,
+            description: desc,
+            callbackUrl,
+            mobile: user.phone,
+            orderCode,
+          });
+        } else if (gateway === "zibal") {
+          gwRes = await requestZibalPayment(env, payInfo.secrets, {
+            amountToman,
+            description: desc,
+            callbackUrl,
+            mobile: user.phone,
+            orderCode,
+          });
+        } else if (gateway === "payping") {
+          gwRes = await requestPaypingPayment(env, payInfo.secrets, {
+            amountToman,
+            description: desc,
+            callbackUrl,
+            mobile: user.phone,
+            payerName: user.full_name,
+            orderCode,
+          });
+        } else {
+          return reply({ detail: "درگاه پرداخت پشتیبانی نمی‌شود." }, 400);
+        }
+
+        await db
+          .prepare(
+            `INSERT INTO payment_orders (
+              id, order_code, user_id, course_id, student_name, student_phone,
+              amount_toman, gateway, gateway_authority, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
+          )
+          .bind(
+            orderId,
+            orderCode,
+            user.id,
+            course.id,
+            user.full_name,
+            user.phone,
+            amountToman,
+            gateway,
+            gwRes.authority
+          )
+          .run();
+
+        return withBookmark(
+          reply({
+            mode: "redirect",
+            order_code: orderCode,
+            payment_url: gwRes.paymentUrl,
+          })
+        );
+      }
+
+      // Payment Gateway Return Callbacks (ZarinPal GET, Zibal GET, PayPing POST/GET)
+      const payCbMatch = pathname.match(/^\/api\/payments\/callback\/(zarinpal|zibal|payping)$/);
+      if (payCbMatch && (method === "GET" || method === "POST")) {
+        const gw = payCbMatch[1];
+        let orderCode = url.searchParams.get("order") || "";
+        let zpStatus = url.searchParams.get("Status") || "";
+        let authority = url.searchParams.get("Authority") || "";
+        let zbSuccess = url.searchParams.get("success") || "";
+        let zbTrackId = url.searchParams.get("trackId") || "";
+        let ppRefId = "";
+        let ppCode = "";
+        let ppStatus = "";
+
+        if (gw === "payping" && method === "POST") {
+          const ct = (request.headers.get("Content-Type") || "").toLowerCase();
+          if (ct.includes("application/json")) {
+            const j = await request.json().catch(() => ({}));
+            ppStatus = String(j.status ?? "");
+            const d = typeof j.data === "string" ? safeJsonParse(j.data, {}) : j.data || j;
+            ppRefId = String(d.paymentRefId || "");
+            ppCode = String(d.paymentCode || "");
+            if (!orderCode && d.clientRefId) orderCode = String(d.clientRefId);
+          } else {
+            const fd = await request.formData().catch(() => null);
+            if (fd) {
+              ppStatus = String(fd.get("status") ?? "");
+              const rawData = fd.get("data");
+              const d = typeof rawData === "string" ? safeJsonParse(rawData, {}) : {};
+              ppRefId = String(d.paymentRefId || fd.get("paymentRefId") || "");
+              ppCode = String(d.paymentCode || fd.get("paymentCode") || "");
+              if (!orderCode && d.clientRefId) orderCode = String(d.clientRefId);
+            }
+          }
+        }
+
+        const lookupAuth = gw === "zarinpal" ? authority : gw === "zibal" ? zbTrackId : ppCode;
+        const orderRow = orderCode
+          ? await db.prepare("SELECT * FROM payment_orders WHERE order_code = ?").bind(orderCode).first()
+          : lookupAuth
+          ? await db.prepare("SELECT * FROM payment_orders WHERE gateway_authority = ?").bind(lookupAuth).first()
+          : null;
+
+        if (!orderRow) {
+          return Response.redirect(`${url.origin}/#payment-result?status=notfound`, 302);
+        }
+
+        const payInfo = await getPaymentSettings(db, env);
+        let verification = { verified: false, error: "تراکنش توسط کاربر لغو شد." };
+
+        if (gw === "zarinpal" && zpStatus === "OK" && authority) {
+          verification = await verifyZarinpalPayment(env, payInfo.secrets, {
+            authority,
+            amountToman: Number(orderRow.amount_toman),
+          });
+        } else if (gw === "zibal" && zbSuccess === "1" && zbTrackId) {
+          verification = await verifyZibalPayment(env, payInfo.secrets, {
+            trackId: zbTrackId,
+          });
+        } else if (gw === "payping" && (ppStatus === "1" || ppRefId)) {
+          verification = await verifyPaypingPayment(env, payInfo.secrets, {
+            paymentRefId: ppRefId,
+            paymentCode: ppCode || orderRow.gateway_authority,
+            amountToman: Number(orderRow.amount_toman),
+          });
+        }
+
+        if (verification.verified) {
+          await fulfillPaidOrder(db, env, orderRow, verification.refId);
+          return Response.redirect(
+            `${url.origin}/#payment-result?order=${encodeURIComponent(orderRow.order_code)}&status=paid`,
+            302
+          );
+        }
+
+        await db
+          .prepare("UPDATE payment_orders SET status = 'failed', receipt_note = ? WHERE id = ? AND status != 'paid'")
+          .bind(String(verification.error || "ناموفق").slice(0, 240), orderRow.id)
+          .run();
+
+        return Response.redirect(
+          `${url.origin}/#payment-result?order=${encodeURIComponent(orderRow.order_code)}&status=failed`,
+          302
+        );
+      }
+
+      // Fetch verified receipt & issued code for the owning student
+      const orderFetchMatch = pathname.match(/^\/api\/payments\/orders\/([^/]+)$/);
+      if (orderFetchMatch && method === "GET") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "لطفاً وارد حساب کاربری خود شوید." }, 401);
+        const oCode = decodeURIComponent(orderFetchMatch[1]);
+        const row = await db
+          .prepare(
+            `SELECT o.*, c.title AS course_title, c.topic AS course_topic
+             FROM payment_orders o
+             LEFT JOIN courses c ON c.id = o.course_id
+             WHERE o.order_code = ? AND o.user_id = ?`
+          )
+          .bind(oCode, user.id)
+          .first();
+        if (!row) return reply({ detail: "سفارش مورد نظر یافت نشد." }, 404);
+        return withBookmark(reply({ order: row }));
+      }
+
+      // ==================== ADMIN: COURSES, ORDERS, STUDENTS & PAYMENT SETTINGS ====================
+      if (pathname === "/api/admin/courses" && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const { results } = await db
+          .prepare(
+            `SELECT c.*, (SELECT COUNT(*) FROM student_enrollments e WHERE e.course_id = c.id AND e.status = 'active') AS enrolled_count
+             FROM courses c ORDER BY c.created_at DESC LIMIT 200`
+          )
+          .all();
+        return withBookmark(
+          reply({
+            courses: (results || []).map((r) => ({
+              ...mapCourseRow(r),
+              enrolled_count: Number(r.enrolled_count || 0),
+            })),
+          })
+        );
+      }
+
+      if (pathname === "/api/admin/courses" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+
+        const body = await readJsonWithLimit(request, 65536);
+        const title = String(body.title || "").trim().slice(0, 200);
+        const topic = String(body.topic || "ریاضی کنکور").trim().slice(0, 80);
+        const description = String(body.description || "").trim().slice(0, 2500);
+        const syllabus = Array.isArray(body.syllabus)
+          ? body.syllabus.map((s) => String(s).trim()).filter(Boolean).slice(0, 40)
+          : String(body.syllabus || "")
+              .split(/\n+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .slice(0, 40);
+        const isPaid = body.is_paid ? 1 : 0;
+        const priceToman = isPaid ? Math.max(0, Math.floor(Number(body.price_toman || 0))) : 0;
+        const discountToman = isPaid ? Math.max(0, Math.floor(Number(body.discount_price_toman || 0))) : 0;
+        const validDays = Math.max(1, Math.min(1825, Number(body.valid_days || 180)));
+        const maxDevices = Math.max(1, Math.min(10, Number(body.max_devices || 2)));
+        const accessScope = String(body.access_scope || topic || "*").trim().slice(0, 200) || "*";
+        const coverTheme = ["blue", "emerald", "indigo", "amber", "slate"].includes(body.cover_theme)
+          ? body.cover_theme
+          : "blue";
+        const featured = body.featured === false ? 0 : 1;
+        const status = body.status === "draft" ? "draft" : "published";
+
+        if (title.length < 2) return reply({ detail: "عنوان دوره باید حداقل ۲ حرف باشد." }, 400);
+        const id = crypto.randomUUID();
+        await db
+          .prepare(
+            `INSERT INTO courses (
+              id, title, topic, description, syllabus_json, is_paid, price_toman, discount_price_toman,
+              valid_days, max_devices, access_scope, cover_theme, featured, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            id,
+            title,
+            topic,
+            description,
+            JSON.stringify(syllabus),
+            isPaid,
+            priceToman,
+            discountToman,
+            validDays,
+            maxDevices,
+            accessScope,
+            coverTheme,
+            featured,
+            status
+          )
+          .run();
+
+        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
+        return withBookmark(reply({ created: true, id }, 201));
+      }
+
+      const adminCourseMatch = pathname.match(/^\/api\/admin\/courses\/([^/]+)$/);
+      if (adminCourseMatch && (method === "PUT" || method === "DELETE")) {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const cid = decodeURIComponent(adminCourseMatch[1]);
+
+        if (method === "DELETE") {
+          await db.prepare("DELETE FROM courses WHERE id = ?").bind(cid).run();
+          ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
+          return withBookmark(reply({ deleted: cid }));
+        }
+
+        const existing = await db.prepare("SELECT * FROM courses WHERE id = ?").bind(cid).first();
+        if (!existing) return reply({ detail: "دوره یافت نشد." }, 404);
+        const body = await readJsonWithLimit(request, 65536);
+
+        const isPaid = body.is_paid !== undefined ? (body.is_paid ? 1 : 0) : Number(existing.is_paid);
+        const priceToman =
+          isPaid === 0
+            ? 0
+            : body.price_toman !== undefined
+            ? Math.max(0, Math.floor(Number(body.price_toman)))
+            : Number(existing.price_toman);
+        const discountToman =
+          isPaid === 0
+            ? 0
+            : body.discount_price_toman !== undefined
+            ? Math.max(0, Math.floor(Number(body.discount_price_toman)))
+            : Number(existing.discount_price_toman);
+        const status = body.status === "draft" || body.status === "published" ? body.status : existing.status;
+
+        await db
+          .prepare(
+            `UPDATE courses SET
+               title = ?, topic = ?, description = ?, is_paid = ?, price_toman = ?,
+               discount_price_toman = ?, access_scope = ?, status = ?
+             WHERE id = ?`
+          )
+          .bind(
+            body.title !== undefined ? String(body.title).trim().slice(0, 200) : existing.title,
+            body.topic !== undefined ? String(body.topic).trim().slice(0, 80) : existing.topic,
+            body.description !== undefined ? String(body.description).trim().slice(0, 2500) : existing.description,
+            isPaid,
+            priceToman,
+            discountToman,
+            body.access_scope !== undefined ? String(body.access_scope).trim().slice(0, 200) : existing.access_scope,
+            status,
+            cid
+          )
+          .run();
+
+        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
+        return withBookmark(reply({ updated: cid }));
+      }
+
+      // Admin Orders & Payment Approval
+      if (pathname === "/api/admin/orders" && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const { results } = await db
+          .prepare(
+            `SELECT o.*, c.title AS course_title
+             FROM payment_orders o
+             LEFT JOIN courses c ON c.id = o.course_id
+             ORDER BY o.created_at DESC LIMIT 200`
+          )
+          .all();
+        return withBookmark(reply({ orders: results || [] }));
+      }
+
+      const approveOrderMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)\/(approve|reject)$/);
+      if (approveOrderMatch && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const oid = decodeURIComponent(approveOrderMatch[1]);
+        const action = approveOrderMatch[2];
+        const row = await db.prepare("SELECT * FROM payment_orders WHERE id = ?").bind(oid).first();
+        if (!row) return reply({ detail: "سفارش پیدا نشد." }, 404);
+
+        if (action === "reject") {
+          await db.prepare("UPDATE payment_orders SET status = 'rejected' WHERE id = ? AND status != 'paid'").bind(oid).run();
+          return withBookmark(reply({ rejected: oid }));
+        }
+
+        const fulfilled = await fulfillPaidOrder(db, env, row, row.receipt_note || "MANUAL-APPROVED");
+        ctx.waitUntil(
+          recordAudit(db, {
+            requestId,
+            actor: owner.sub,
+            action: "order.approve_manual",
+            target: row.order_code,
+            status: "success",
+            ipHash,
+            userAgent,
+            meta: { student_phone: row.student_phone, code: fulfilled.issued_code_plain },
+          })
+        );
+        return withBookmark(reply({ approved: true, ...fulfilled }));
+      }
+
+      // Admin Students List & Manual Course Grant
+      if (pathname === "/api/admin/students" && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const { results } = await db
+          .prepare(
+            `SELECT u.id, u.full_name, u.phone, u.grade, u.status, u.created_at, u.last_login_at,
+                    (SELECT COUNT(*) FROM student_enrollments e WHERE e.user_id = u.id AND e.status = 'active') AS courses_count
+             FROM student_accounts u
+             ORDER BY u.created_at DESC LIMIT 250`
+          )
+          .all();
+        return withBookmark(reply({ students: results || [] }));
+      }
+
+      if (pathname === "/api/admin/students/grant-course" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const body = await readJsonWithLimit(request, 8192);
+        const phone = normalizeIranPhone(body.phone || "");
+        const userId = String(body.user_id || "").trim();
+        const courseId = String(body.course_id || "").trim();
+
+        const user = userId
+          ? await db.prepare("SELECT * FROM student_accounts WHERE id = ?").bind(userId).first()
+          : await db.prepare("SELECT * FROM student_accounts WHERE phone = ?").bind(phone).first();
+        if (!user) return reply({ detail: "دانش‌آموز با این مشخصات ثبت‌نام نکرده است." }, 404);
+
+        const course = await db.prepare("SELECT * FROM courses WHERE id = ?").bind(courseId).first();
+        if (!course) return reply({ detail: "دوره مورد نظر یافت نشد." }, 404);
+
+        const grant = await grantCourseToStudent(db, env, { user, course, orderId: null });
+        return withBookmark(
+          reply({
+            granted: true,
+            student_name: user.full_name,
+            course_title: course.title,
+            access_code: grant.access_code_plain,
+          })
+        );
+      }
+
+      // Admin Payment Gateway Settings (stored in D1 + reads Secrets status)
+      if (pathname === "/api/admin/payment-settings" && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const payInfo = await getPaymentSettings(db, env);
+        return withBookmark(
+          reply({
+            settings: payInfo.settings,
+            secrets_status: {
+              zarinpal_merchant_set: payInfo.secrets.hasZarinpalSecret,
+              zibal_merchant_set: payInfo.secrets.hasZibalSecret,
+              payping_token_set: payInfo.secrets.hasPaypingSecret,
+              proxy_set: payInfo.secrets.hasProxy,
+            },
+            active_gateways: payInfo.publicConfig.gateways,
+          })
+        );
+      }
+
+      if (pathname === "/api/admin/payment-settings" && method === "PUT") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const body = await readJsonWithLimit(request, 16384);
+        const clean = {
+          zarinpal_enabled: Boolean(body.zarinpal_enabled),
+          zarinpal_sandbox: Boolean(body.zarinpal_sandbox),
+          zibal_enabled: Boolean(body.zibal_enabled),
+          zibal_sandbox: Boolean(body.zibal_sandbox),
+          payping_enabled: Boolean(body.payping_enabled),
+          card_to_card_enabled: Boolean(body.card_to_card_enabled),
+          card_number: String(body.card_number || "").trim().slice(0, 40),
+          card_holder: String(body.card_holder || "").trim().slice(0, 80),
+          card_bank: String(body.card_bank || "").trim().slice(0, 60),
+          card_instructions: String(body.card_instructions || "").trim().slice(0, 500),
+        };
+        await db
+          .prepare(
+            `INSERT INTO site_settings (key, value_json, updated_at)
+             VALUES ('payment_settings', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+          )
+          .bind(JSON.stringify(clean))
+          .run();
+        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
+        const updated = await getPaymentSettings(db, env);
+        return withBookmark(reply({ saved: true, active_gateways: updated.publicConfig.gateways }));
+      }
+
       // ==================== FULL JSON BACKUP (OWNER ONLY) ====================
       if (pathname === "/api/admin/backup" && method === "GET") {
         const owner = await verifyOwnerRequest(request, env, db);
@@ -2596,7 +3524,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v7-telegram-vault",
+            engine: "mathlab-enterprise-v8-academy-commerce",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
