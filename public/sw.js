@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mathlab-ent-v7-tgvault';
+const CACHE_NAME = 'mathlab-ent-v7.1-pro-ui';
 const CORE = ['/', '/styles.css', '/app.js', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -30,7 +30,6 @@ self.addEventListener('fetch', (e) => {
             return res;
           })
           .catch(() => cached);
-        // Serve instantly from cache if available; update silently in background!
         return cached || netPromise;
       })
     )

@@ -1,10 +1,9 @@
 /**
- * MATHLAB Enterprise Edge v4 — Strict-CSP Frontend Client (Zero inline JS)
- * - XSS-safe HTML escaping for all dynamic strings
- * - HttpOnly Cookie Auth (credentials: 'same-origin') + silent token refresh
- * - D1 Read Replication Bookmark propagation (X-D1-Bookmark)
- * - Zero-Loss Exam Auto-Save + Exponential Backoff & Random Jitter Queue
- * - Optional Cloudflare Turnstile Widget Integration
+ * MATHLAB Academy UI v7.1 — Strict-CSP, Zero-Framework Frontend Client
+ * - 100% compatible with Cloudflare Workers v7.0 (Telegram Vault + Floating S3 + D1 Edge)
+ * - 0ms Instant Hydrate (localStorage + SWR Service Worker + Single /api/bootstrap)
+ * - Clean Academic UX: Topic filters, Instant Search, Answer-Sheet Navigator, Analytical Karnameh
+ * - Hidden Owner Workspace: Ctrl+Shift+A / 5 rapid taps on brand logo / #admin
  */
 (() => {
   "use strict";
@@ -12,10 +11,77 @@
   const API = window.location.origin;
   const DRAFT_KEY = "mathlab_active_exam_draft_v4";
   const QUEUE_KEY = "mathlab_pending_submissions_v4";
-  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v51";
+  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v71";
+  const THEME_KEY = "mathlab_theme_v71";
+  const DEVICE_ID_KEY = "mathlab_device_fingerprint_v5";
+
   let katexReadyPromise = null;
   let hlsReadyPromise = null;
+  let d1Bookmark = "";
+  let turnstileSiteKey = null;
+  let turnstileWidgetId = null;
 
+  let examsCache = [];
+  let lessonsCache = [];
+  let vaultVideosCache = [];
+  let examTopicFilter = "all";
+  let lessonTopicFilter = "all";
+  let examSearchQuery = "";
+  let lessonSearchQuery = "";
+
+  let currentExam = null;
+  let currentAnswers = {};
+  let currentSessionKey = null;
+  let timerInterval = null;
+  let startedAt = 0;
+  let lastKarnamehRes = null;
+  let activeReviewFilter = "all";
+
+  let activeMultipart = null;
+  let activeHlsInstance = null;
+  let watermarkTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safeHref(url) {
+    try {
+      const u = new URL(String(url || ""));
+      return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : "#";
+    } catch {
+      return "#";
+    }
+  }
+
+  function toFaDigits(v) {
+    return String(v ?? "").replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+  }
+
+  // ---- THEME (ACADEMIC LIGHT DEFAULT + OPTIONAL REFINED DARK) ----
+  function applyTheme(theme) {
+    const isDark = theme === "dark";
+    document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+    const icon = $("themeIcon");
+    if (icon) icon.innerHTML = `<use href="${isDark ? "#i-sun" : "#i-moon"}"/>`;
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute("content", isDark ? "#0f172a" : "#1d4ed8");
+    try { localStorage.setItem(THEME_KEY, isDark ? "dark" : "light"); } catch {}
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+    applyTheme(cur === "dark" ? "light" : "dark");
+  }
+
+  // ---- NON-BLOCKING ASSET LOADERS ----
   function loadStylesheetAsync(href, id) {
     if (document.getElementById(id)) return;
     const link = document.createElement("link");
@@ -64,114 +130,6 @@
       );
     }
     return hlsReadyPromise;
-  }
-
-  function renderExamsList(list) {
-    const box = $("examsGrid");
-    examsCache = list || [];
-    if (!examsCache.length) {
-      box.innerHTML = '<div class="card">هنوز آزمونی منتشر نشده است.</div>';
-      return;
-    }
-    box.innerHTML = examsCache
-      .map(
-        (ex) => `
-        <div class="card">
-          <span class="badge">${Number(ex.duration_minutes)} دقیقه • ${ex.questions.length} سوال</span>
-          <h3 class="mt-12">${esc(ex.title)}</h3>
-          <p class="card-sub">${esc(ex.subtitle)}</p>
-          <button class="btn full" data-action="start-exam" data-id="${esc(ex.id)}">شروع آزمون</button>
-        </div>`
-      )
-      .join("");
-  }
-
-  function renderLessonsList(lessons) {
-    const box = $("lessonsGrid");
-    const items = lessons || [];
-    if (!items.length) {
-      box.innerHTML = '<div class="card">هنوز تدریسی منتشر نشده است.</div>';
-      return;
-    }
-    box.innerHTML = items
-      .map(
-        (l) => `
-        <div class="card">
-          <span class="badge">#${esc(l.topic)}</span>
-          <h3 class="mt-12">${esc(l.title)}</h3>
-          <p class="card-sub">${esc(l.description)}</p>
-          ${renderVideoEmbed(l.video_url)}
-          <div class="btn-group">
-            <a class="btn" href="${esc(safeHref(l.video_url))}" target="_blank" rel="noopener noreferrer">▶️ باز کردن ویدیو</a>
-            ${
-              l.pdf_url
-                ? `<a class="btn secondary" href="${esc(safeHref(l.pdf_url))}" target="_blank" rel="noopener noreferrer">📄 دانلود جزوه PDF</a>`
-                : ""
-            }
-          </div>
-        </div>`
-      )
-      .join("");
-  }
-
-  function renderVaultVideosList(vids) {
-    const box = $("vaultVideosGrid");
-    if (!box) return;
-    const list = vids || [];
-    if (!list.length) {
-      box.innerHTML = '<div class="card">هنوز ویدیوی قفل‌داری در گاوصندوق منتشر نشده است.</div>';
-      return;
-    }
-    box.innerHTML = list
-      .map((v) => {
-        const mins = v.duration_seconds ? `${Math.max(1, Math.round(v.duration_seconds / 60))} دقیقه` : "";
-        return `
-          <div class="card">
-            <div class="card-row">
-              <span class="badge">#${esc(v.topic)}</span>
-              <span class="badge ${v.is_locked ? (v.can_play ? "ok" : "warn") : "ok"}">
-                ${v.is_locked ? (v.can_play ? "🔓 قفل باز (AES-128)" : "🔒 قفل‌دار") : "رایگان (AES-128)"}
-              </span>
-            </div>
-            <h3 class="mt-12">${esc(v.title)}</h3>
-            <p class="card-sub">${esc(v.description || "")} ${mins ? `• ${mins}` : ""} • ${Number(v.size_mb)} MB</p>
-            <button class="btn full ${v.can_play ? "" : "secondary"}" data-action="play-vault" data-id="${esc(v.id)}">
-              ${v.can_play ? "▶️ پخش امن رمزگشایی‌شده" : "🔐 نیاز به کد اشتراک"}
-            </button>
-          </div>`;
-      })
-      .join("");
-  }
-
-
-  let d1Bookmark = "";
-  let turnstileSiteKey = null;
-  let turnstileWidgetId = null;
-  let examsCache = [];
-  let currentExam = null;
-  let currentAnswers = {};
-  let currentSessionKey = null;
-  let timerInterval = null;
-  let startedAt = 0;
-
-  const $ = (id) => document.getElementById(id);
-
-  function esc(val) {
-    return String(val ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  function safeHref(url) {
-    try {
-      const u = new URL(String(url || ""));
-      return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : "#";
-    } catch {
-      return "#";
-    }
   }
 
   function renderMath(el) {
@@ -228,7 +186,7 @@
     el.innerHTML = "";
     turnstileWidgetId = window.turnstile.render(el, {
       sitekey: turnstileSiteKey,
-      theme: "dark",
+      theme: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
     });
   }
 
@@ -237,25 +195,304 @@
     return window.turnstile.getResponse(turnstileWidgetId) || "";
   }
 
+  // ---- NAVIGATION (SIDEBAR + MOBILE BOTTOM BAR + ADMIN SUB-TABS) ----
+  const TAB_TITLES = {
+    exams: "آزمون‌های آنلاین و کارنامه تحلیلی",
+    lessons: "کلاس‌های تدریس و جزوات PDF",
+    admin: "میز کار مدیریت مدرس",
+  };
+
   function showTab(name) {
-    ["exams", "lessons", "admin"].forEach((t) => $("tab-" + t).classList.add("hidden"));
-    $("tab-" + name).classList.remove("hidden");
-    document.querySelectorAll("nav.tabs button").forEach((b) => {
+    ["exams", "lessons", "admin"].forEach((t) => {
+      const sec = $("tab-" + t);
+      if (sec) sec.classList.toggle("hidden", t !== name);
+    });
+    document.querySelectorAll("[data-tab]").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === name);
     });
+    const titleEl = $("topbarPageTitle");
+    if (titleEl && TAB_TITLES[name]) titleEl.textContent = TAB_TITLES[name];
     if (name === "admin") {
       checkAdminSession();
       previewExamJson();
     }
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  function showAdminSection(secKey) {
+    ["overview", "codes", "content", "reports"].forEach((k) => {
+      const el = $("admin-sec-" + k);
+      if (el) el.classList.toggle("hidden", k !== secKey);
+    });
+    document.querySelectorAll("[data-admin-sec]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.adminSec === secKey);
+    });
+  }
+
+  function updateSummaryCounters() {
+    const totalLessons = (vaultVideosCache?.length || 0) + (lessonsCache?.length || 0);
+    if ($("sideExamCount")) $("sideExamCount").textContent = toFaDigits(examsCache.length);
+    if ($("sideLessonCount")) $("sideLessonCount").textContent = toFaDigits(totalLessons);
+    if ($("heroExamCount")) $("heroExamCount").textContent = toFaDigits(examsCache.length);
+    if ($("heroVideoCount")) $("heroVideoCount").textContent = toFaDigits(totalLessons);
+  }
+
+  // ---- TOPIC EXTRACTION & FILTER PILLS ----
+  function getExamTopics(ex) {
+    const set = new Set();
+    (ex.questions || []).forEach((q) => {
+      if (q.topic) set.add(String(q.topic).trim());
+    });
+    (ex.tags || []).forEach((t) => {
+      if (t) set.add(String(t).trim());
+    });
+    return Array.from(set);
+  }
+
+  function renderTopicPills(containerId, topics, activeTopic, actionName) {
+    const box = $(containerId);
+    if (!box) return;
+    const unique = Array.from(new Set(topics.filter(Boolean)));
+    if (unique.length < 1) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = [
+      `<button class="pill ${activeTopic === "all" ? "active" : ""}" data-action="${actionName}" data-topic="all">همه مباحث</button>`,
+      ...unique.map(
+        (t) =>
+          `<button class="pill ${activeTopic === t ? "active" : ""}" data-action="${actionName}" data-topic="${esc(t)}">${esc(t)}</button>`
+      ),
+    ].join("");
+  }
+
+  function renderExamsList(list) {
+    examsCache = list || [];
+    updateSummaryCounters();
+
+    const allTopics = [];
+    examsCache.forEach((ex) => getExamTopics(ex).forEach((t) => allTopics.push(t)));
+    renderTopicPills("examTopicPills", allTopics, examTopicFilter, "filter-exam-topic");
+
+    const box = $("examsGrid");
+    if (!box) return;
+
+    const q = examSearchQuery.trim().toLowerCase();
+    const filtered = examsCache.filter((ex) => {
+      const topics = getExamTopics(ex);
+      const topicOk = examTopicFilter === "all" || topics.includes(examTopicFilter);
+      const searchOk =
+        !q ||
+        String(ex.title || "").toLowerCase().includes(q) ||
+        String(ex.subtitle || "").toLowerCase().includes(q) ||
+        topics.some((t) => t.toLowerCase().includes(q));
+      return topicOk && searchOk;
+    });
+
+    if (!filtered.length) {
+      box.innerHTML = `<div class="empty-state">
+        <svg class="ic ic-lg"><use href="#i-exam"/></svg>
+        <strong>${examsCache.length ? "آزمونی با این فیلتر پیدا نشد" : "هنوز آزمونی منتشر نشده است"}</strong>
+        <span>${examsCache.length ? "فیلتر مبحث یا عبارت جستجو را تغییر دهید." : "به زودی اولین آزمون ریاضی کنکور در این بخش قرار می‌گیرد."}</span>
+      </div>`;
+      return;
+    }
+
+    box.innerHTML = filtered
+      .map((ex) => {
+        const topics = getExamTopics(ex);
+        const primaryTopic = topics[0] || "ریاضی کنکور";
+        const qCount = (ex.questions || []).length;
+        return `
+          <article class="exam-card">
+            <div class="exam-card-head">
+              <span class="badge">${esc(primaryTopic)}</span>
+              <span class="badge ok">نمره منفی استاندارد</span>
+            </div>
+            <h3 class="exam-card-title">${esc(ex.title)}</h3>
+            <p class="exam-card-desc">${esc(ex.subtitle || "آزمون استاندارد با کارنامه تحلیلی و درصد مبحثی")}</p>
+            <div class="exam-meta-strip">
+              <span class="exam-meta-item tnum">
+                <svg class="ic ic-sm"><use href="#i-clock"/></svg>
+                ${toFaDigits(Number(ex.duration_minutes))} دقیقه
+              </span>
+              <span class="exam-meta-item tnum">
+                <svg class="ic ic-sm"><use href="#i-exam"/></svg>
+                ${toFaDigits(qCount)} سوال تستی
+              </span>
+            </div>
+            <button class="btn full" data-action="start-exam" data-id="${esc(ex.id)}">
+              <span>شروع آزمون</span>
+              <svg class="ic ic-sm"><use href="#i-arrow-left"/></svg>
+            </button>
+          </article>`;
+      })
+      .join("");
+  }
+
+  function renderLessonsAndVaultFiltered() {
+    const allTopics = [
+      ...vaultVideosCache.map((v) => v.topic),
+      ...lessonsCache.map((l) => l.topic),
+    ];
+    renderTopicPills("lessonTopicPills", allTopics, lessonTopicFilter, "filter-lesson-topic");
+    renderVaultVideosList(vaultVideosCache, true);
+    renderLessonsList(lessonsCache, true);
+  }
+
+  function renderVideoEmbed(rawUrl) {
+    const url = safeHref(rawUrl);
+    if (url === "#") return "";
+    const aparatMatch = url.match(/aparat\.com\/v\/([a-zA-Z0-9_-]+)/i);
+    if (aparatMatch) {
+      const vid = encodeURIComponent(aparatMatch[1]);
+      return `<div class="video-wrap"><iframe class="video-iframe" src="https://www.aparat.com/video/video/embed/videohash/${vid}/vt/frame" allowfullscreen loading="lazy"></iframe></div>`;
+    }
+    if (/player\.arvancloud\.ir/i.test(url)) {
+      return `<div class="video-wrap"><iframe class="video-iframe" src="${esc(url)}" allowfullscreen loading="lazy"></iframe></div>`;
+    }
+    if (/\.(mp4|webm|m4v)(\?|$)/i.test(url)) {
+      return `<div class="video-wrap"><video class="video-player" controls preload="metadata" playsinline src="${esc(url)}"></video></div>`;
+    }
+    return "";
+  }
+
+  function renderLessonsList(lessons, skipPills = false) {
+    lessonsCache = lessons || [];
+    updateSummaryCounters();
+    if (!skipPills) {
+      const allTopics = [
+        ...vaultVideosCache.map((v) => v.topic),
+        ...lessonsCache.map((l) => l.topic),
+      ];
+      renderTopicPills("lessonTopicPills", allTopics, lessonTopicFilter, "filter-lesson-topic");
+    }
+
+    const box = $("lessonsGrid");
+    if (!box) return;
+    const q = lessonSearchQuery.trim().toLowerCase();
+    const filtered = lessonsCache.filter((l) => {
+      const tOk = lessonTopicFilter === "all" || l.topic === lessonTopicFilter;
+      const sOk =
+        !q ||
+        String(l.title || "").toLowerCase().includes(q) ||
+        String(l.topic || "").toLowerCase().includes(q) ||
+        String(l.description || "").toLowerCase().includes(q);
+      return tOk && sOk;
+    });
+
+    if (!filtered.length) {
+      box.innerHTML = `<div class="empty-state">
+        <svg class="ic ic-lg"><use href="#i-file"/></svg>
+        <strong>${lessonsCache.length ? "تدریسی با این فیلتر یافت نشد" : "هنوز تدریس عمومی یا جزوه‌ای منتشر نشده است"}</strong>
+        <span>${lessonsCache.length ? "فیلتر مبحث را تغییر دهید." : "تدریس‌ها و جزوات رایگان پس از انتشار اینجا نمایش داده می‌شوند."}</span>
+      </div>`;
+      return;
+    }
+
+    box.innerHTML = filtered
+      .map(
+        (l) => `
+        <article class="card mb-0">
+          <div class="card-row">
+            <span class="badge">${esc(l.topic)}</span>
+            <span class="badge ok">دسترسی آزاد</span>
+          </div>
+          <h3 class="exam-card-title mt-12">${esc(l.title)}</h3>
+          <p class="card-sub">${esc(l.description || "")}</p>
+          ${renderVideoEmbed(l.video_url)}
+          <div class="btn-group mt-12">
+            <a class="btn sm" href="${esc(safeHref(l.video_url))}" target="_blank" rel="noopener noreferrer">
+              <svg class="ic ic-sm"><use href="#i-video"/></svg>
+              <span>مشاهده ویدیو</span>
+            </a>
+            ${
+              l.pdf_url
+                ? `<a class="btn secondary sm" href="${esc(safeHref(l.pdf_url))}" target="_blank" rel="noopener noreferrer">
+                    <svg class="ic ic-sm"><use href="#i-file"/></svg>
+                    <span>دانلود جزوه PDF</span>
+                   </a>`
+                : ""
+            }
+          </div>
+        </article>`
+      )
+      .join("");
+  }
+
+  function renderVaultVideosList(vids, skipPills = false) {
+    vaultVideosCache = vids || [];
+    updateSummaryCounters();
+    if (!skipPills) {
+      const allTopics = [
+        ...vaultVideosCache.map((v) => v.topic),
+        ...lessonsCache.map((l) => l.topic),
+      ];
+      renderTopicPills("lessonTopicPills", allTopics, lessonTopicFilter, "filter-lesson-topic");
+    }
+
+    const box = $("vaultVideosGrid");
+    if (!box) return;
+    const q = lessonSearchQuery.trim().toLowerCase();
+    const filtered = vaultVideosCache.filter((v) => {
+      const tOk = lessonTopicFilter === "all" || v.topic === lessonTopicFilter;
+      const sOk =
+        !q ||
+        String(v.title || "").toLowerCase().includes(q) ||
+        String(v.topic || "").toLowerCase().includes(q) ||
+        String(v.description || "").toLowerCase().includes(q);
+      return tOk && sOk;
+    });
+
+    if (!filtered.length) {
+      box.innerHTML = `<div class="empty-state">
+        <svg class="ic ic-lg"><use href="#i-video"/></svg>
+        <strong>${vaultVideosCache.length ? "جلسه‌ای با این فیلتر پیدا نشد" : "هنوز جلسه اختصاصی‌ای منتشر نشده است"}</strong>
+        <span>${vaultVideosCache.length ? "مبحث یا کلمه جستجو را تغییر دهید." : "جلسات ویدیویی دوره‌ها به محض بارگذاری در این بخش نمایش داده می‌شوند."}</span>
+      </div>`;
+      return;
+    }
+
+    box.innerHTML = filtered
+      .map((v) => {
+        const mins = v.duration_seconds
+          ? `${toFaDigits(Math.max(1, Math.round(v.duration_seconds / 60)))} دقیقه`
+          : "جلسه ویدیویی";
+        const isLockedUI = v.is_locked && !v.can_play;
+        const statusHtml = v.can_play
+          ? `<span class="cover-status open"><svg class="ic ic-sm"><use href="#i-unlock"/></svg>${v.is_locked ? "فعال‌شده" : "رایگان"}</span>`
+          : `<span class="cover-status locked"><svg class="ic ic-sm"><use href="#i-lock"/></svg>نیازمند کد دوره</span>`;
+
+        return `
+          <article class="course-card">
+            <div class="course-cover ${isLockedUI ? "is-locked" : ""}">
+              <div class="course-cover-top">
+                <span class="cover-topic">${esc(v.topic)}</span>
+                ${statusHtml}
+              </div>
+              <div class="cover-math-mark tnum">
+                <span>${mins}</span>
+                <span>•</span>
+                <span>${toFaDigits(Number(v.size_mb))} مگابایت</span>
+              </div>
+            </div>
+            <div class="course-body">
+              <h3>${esc(v.title)}</h3>
+              <p>${esc(v.description || "جلسه تدریس اختصاصی آکادمی ریاضی مثلب")}</p>
+              <button class="btn full ${v.can_play ? "" : "secondary"}" data-action="play-vault" data-id="${esc(v.id)}">
+                <svg class="ic ic-sm"><use href="${v.can_play ? "#i-video" : "#i-lock"}"/></svg>
+                <span>${v.can_play ? "پخش جلسه تدریس" : "باز کردن با کد اشتراک"}</span>
+              </button>
+            </div>
+          </article>`;
+      })
+      .join("");
   }
 
   // ---- ANTI-SPIKE SUBMISSION QUEUE ----
   function getPendingQueue() {
-    try {
-      return JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]");
-    } catch {
-      return [];
-    }
+    try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]"); }
+    catch { return []; }
   }
 
   function setPendingQueue(items) {
@@ -263,7 +500,7 @@
     const badge = $("pendingQueueBadge");
     const banner = $("queueBanner");
     if (items.length > 0) {
-      badge.textContent = `${items.length} کارنامه در صف ارسال`;
+      badge.textContent = `${toFaDigits(items.length)} کارنامه در صف ارسال`;
       badge.classList.remove("hidden");
       banner.classList.remove("hidden");
     } else {
@@ -312,30 +549,13 @@
     setPendingQueue(remaining);
   }
 
-  // ---- EXAMS ----
+  // ---- EXAMS & INTERACTIVE RUNNER ----
   async function loadExams() {
-    const box = $("examsGrid");
     try {
       const data = await apiFetch("/api/exams");
-      examsCache = data.exams || [];
-      if (!examsCache.length) {
-        box.innerHTML =
-          '<div class="card">هنوز آزمونی منتشر نشده است. از پنل کنترل مدرس اولین آزمون را بسازید.</div>';
-        return;
-      }
-      box.innerHTML = examsCache
-        .map(
-          (ex) => `
-          <div class="card">
-            <span class="badge">${Number(ex.duration_minutes)} دقیقه • ${ex.questions.length} سوال</span>
-            <h3 class="mt-12">${esc(ex.title)}</h3>
-            <p class="card-sub">${esc(ex.subtitle)}</p>
-            <button class="btn full" data-action="start-exam" data-id="${esc(ex.id)}">شروع آزمون</button>
-          </div>`
-        )
-        .join("");
+      renderExamsList(data.exams || []);
     } catch (e) {
-      box.innerHTML = `<div class="card msg err">${esc(e.message)}</div>`;
+      if ($("examsGrid")) $("examsGrid").innerHTML = `<div class="card msg err">${esc(e.message)}</div>`;
     }
   }
 
@@ -351,6 +571,23 @@
         startedAt,
       })
     );
+  }
+
+  function updateExamProgressUI() {
+    if (!currentExam) return;
+    const total = (currentExam.questions || []).length;
+    const answered = Object.keys(currentAnswers).length;
+    const pct = total > 0 ? Math.round((answered / total) * 100) : 0;
+    if ($("answeredCounterBadge")) {
+      $("answeredCounterBadge").textContent = `پاسخ: ${toFaDigits(answered)} از ${toFaDigits(total)}`;
+    }
+    if ($("examProgressFill")) {
+      $("examProgressFill").style.width = `${pct}%`;
+    }
+    (currentExam.questions || []).forEach((q) => {
+      const dot = $(`qdot-${q.id}`);
+      if (dot) dot.classList.toggle("answered", currentAnswers[q.id] !== undefined);
+    });
   }
 
   function startExam(examId) {
@@ -377,39 +614,63 @@
     $("karnamehView").classList.add("hidden");
     $("examRunnerView").classList.remove("hidden");
     $("runTitle").textContent = currentExam.title;
-    $("runSub").textContent = currentExam.subtitle || "";
+    $("runSub").textContent = currentExam.subtitle || "آزمون استاندارد ریاضی مثلب";
+
+    // Build Interactive Question Navigator (پاسخبرگ سریع)
+    const navGrid = $("questionNavGrid");
+    if (navGrid) {
+      navGrid.innerHTML = currentExam.questions
+        .map(
+          (q, idx) =>
+            `<button class="q-dot ${currentAnswers[q.id] !== undefined ? "answered" : ""}" id="qdot-${esc(q.id)}" data-action="jump-q" data-qid="${esc(q.id)}">${toFaDigits(idx + 1)}</button>`
+        )
+        .join("");
+    }
 
     const qc = $("questionsContainer");
     qc.innerHTML = currentExam.questions
       .map(
         (q, idx) => `
-        <div class="card">
-          <div class="card-row">
-            <strong>سوال ${idx + 1}</strong>
-            <span class="badge">${esc(q.topic || "ریاضی")}</span>
+        <article class="question-card" id="qcard-${esc(q.id)}">
+          <div class="q-header">
+            <div class="q-num-badge">
+              <span class="q-num-circle">${toFaDigits(idx + 1)}</span>
+              <span>سوال ${toFaDigits(idx + 1)}</span>
+            </div>
+            <span class="badge neutral">${esc(q.topic || "ریاضی")}</span>
           </div>
-          <p>${esc(q.text)}</p>
+          <p class="q-body">${esc(q.text)}</p>
           ${q.image_url ? `<img class="q-img" src="${esc(safeHref(q.image_url))}" alt="تصویر سوال" />` : ""}
-          ${q.options
-            .map(
-              (opt, oi) => `
-              <button class="opt ${currentAnswers[q.id] === oi ? "selected" : ""}"
-                data-action="pick-opt" data-qid="${esc(q.id)}" data-oi="${oi}"
-                id="opt-${esc(q.id)}-${oi}">${oi + 1}) ${esc(opt)}</button>`
-            )
-            .join("")}
-        </div>`
+          <div>
+            ${q.options
+              .map(
+                (opt, oi) => `
+                <button class="opt ${currentAnswers[q.id] === oi ? "selected" : ""}"
+                  data-action="pick-opt" data-qid="${esc(q.id)}" data-oi="${oi}"
+                  id="opt-${esc(q.id)}-${oi}">
+                  <span class="opt-idx">${toFaDigits(oi + 1)}</span>
+                  <span>${esc(opt)}</span>
+                </button>`
+              )
+              .join("")}
+          </div>
+        </article>`
       )
       .join("");
+
+    updateExamProgressUI();
     renderMath(qc);
 
     const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
     let secLeft = Math.max(0, currentExam.duration_minutes * 60 - elapsedSec);
     clearInterval(timerInterval);
+    const tBox = $("timerBox");
     const tick = () => {
       const m = String(Math.floor(secLeft / 60)).padStart(2, "0");
       const s = String(secLeft % 60).padStart(2, "0");
-      $("timerBox").textContent = `${m}:${s}`;
+      tBox.textContent = `${m}:${s}`;
+      tBox.classList.toggle("low", secLeft <= 300 && secLeft > 60);
+      tBox.classList.toggle("critical", secLeft <= 60);
       if (secLeft <= 0) {
         clearInterval(timerInterval);
         submitCurrentExam(true);
@@ -419,6 +680,7 @@
     tick();
     timerInterval = setInterval(tick, 1000);
     saveDraft();
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   function pickOpt(qid, oi) {
@@ -428,7 +690,13 @@
       const el = $(`opt-${qid}-${i}`);
       if (el) el.classList.toggle("selected", currentAnswers[qid] === i);
     }
+    updateExamProgressUI();
     saveDraft();
+  }
+
+  function jumpToQuestion(qid) {
+    const card = $(`qcard-${qid}`);
+    if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function exitExam() {
@@ -436,14 +704,16 @@
     $("examRunnerView").classList.add("hidden");
     $("karnamehView").classList.add("hidden");
     $("examListView").classList.remove("hidden");
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   async function submitCurrentExam(autoTimeout = false) {
     let name = $("studentName").value.trim();
     if (name.length < 2) {
-      if (autoTimeout) name = "دانش‌آموز (اتمام وقت)";
+      if (autoTimeout) name = "داوطلب (اتمام زمان)";
       else {
-        alert("لطفاً نام و نام خانوادگی خود را وارد کنید.");
+        alert("لطفاً نام و نام خانوادگی خود را جهت صدور کارنامه وارد کنید.");
+        $("studentName").focus();
         return;
       }
     }
@@ -452,7 +722,7 @@
     const btn = $("submitExamBtn");
     const statusBox = $("submitStatusMsg");
     btn.disabled = true;
-    statusBox.innerHTML = '<div class="msg ok">در حال ثبت ایمن پاسخنامه و محاسبه تراز و رتبه...</div>';
+    statusBox.innerHTML = '<div class="msg ok">در حال ثبت پاسخنامه و محاسبه درصد، تراز و رتبه زنده...</div>';
 
     const payload = {
       student_name: name,
@@ -463,7 +733,7 @@
 
     try {
       const res = await sendWithBackoffJitter(currentExam.id, payload, 5, (attempt, max, ms) => {
-        statusBox.innerHTML = `<div class="msg warn">ترافیک لحظه‌ای بالاست؛ تلاش مجدد هوشمند (${attempt}/${max}) تا ${(
+        statusBox.innerHTML = `<div class="msg warn">ترافیک لحظه‌ای بالاست؛ تلاش مجدد خودکار (${toFaDigits(attempt)}/${toFaDigits(max)}) تا ${(
           ms / 1000
         ).toFixed(1)} ثانیه دیگر...</div>`;
       });
@@ -475,7 +745,7 @@
       );
       q.push({ examId: currentExam.id, payload });
       setPendingQueue(q);
-      statusBox.innerHTML = `<div class="msg warn">پاسخنامه شما در صف امن دستگاه ذخیره شد و به‌محض پایداری اینترنت ارسال می‌شود. (${esc(
+      statusBox.innerHTML = `<div class="msg warn">پاسخنامه شما با امنیت کامل در حافظه دستگاه ذخیره شد و به محض اتصال اینترنت ثبت می‌شود. (${esc(
         e.message
       )})</div>`;
     } finally {
@@ -483,7 +753,39 @@
     }
   }
 
+  function renderKarnamehReviewList(review, filter) {
+    const filtered = (review || []).filter((r) => filter === "all" || r.status === filter);
+    if (!filtered.length) {
+      return '<div class="empty-state"><strong>موردی در این دسته‌بندی وجود ندارد</strong><span>فیلتر دیگری را انتخاب کنید.</span></div>';
+    }
+    return filtered
+      .map((r) => {
+        const origIdx = (review || []).indexOf(r);
+        const cls = r.status === "correct" ? "r-correct" : r.status === "wrong" ? "r-wrong" : "r-blank";
+        const badgeCls = r.status === "correct" ? "ok" : r.status === "wrong" ? "bad" : "warn";
+        const lbl = r.status === "correct" ? "پاسخ صحیح" : r.status === "wrong" ? "پاسخ اشتباه" : "نزده";
+        const chosenTxt =
+          r.chosen === null || r.chosen === undefined
+            ? "—"
+            : `گزینه ${toFaDigits(Number(r.chosen) + 1)}`;
+        return `
+          <div class="review-item ${cls}">
+            <div class="card-row">
+              <strong>سوال ${toFaDigits(origIdx + 1)} • ${esc(r.topic)}</strong>
+              <span class="badge ${badgeCls}">${lbl}</span>
+            </div>
+            <div class="card-sub mt-8">
+              پاسخ شما: <strong>${chosenTxt}</strong> &nbsp;|&nbsp; کلید صحیح: <strong class="st-ok">گزینه ${toFaDigits(Number(r.correct_index) + 1)}</strong>
+            </div>
+            ${r.explanation ? `<p class="mt-8 mb-0">${esc(r.explanation)}</p>` : ""}
+          </div>`;
+      })
+      .join("");
+  }
+
   function renderKarnameh(res) {
+    lastKarnamehRes = res;
+    activeReviewFilter = "all";
     $("examRunnerView").classList.add("hidden");
     $("examListView").classList.add("hidden");
     const kv = $("karnamehView");
@@ -491,106 +793,106 @@
     const s = res.summary;
 
     const topicsHtml = Object.entries(res.topic_breakdown || {})
-      .map(
-        ([t, v]) => `
-        <div class="mt-12">
-          <div class="card-row">
-            <strong>${esc(t)}</strong>
-            <span>${Number(v.percentage)}% (${v.correct}✓ / ${v.wrong}✗ / ${v.blank}⚪)</span>
-          </div>
-          <div class="bar-bg"><div class="bar-fill" style="width:${Math.max(
-            0,
-            Math.min(100, Number(v.percentage))
-          )}%"></div></div>
-        </div>`
-      )
+      .map(([t, v]) => {
+        const pct = Number(v.percentage);
+        const level =
+          pct >= 65
+            ? { label: "نقطه قوت", cls: "ok" }
+            : pct >= 35
+            ? { label: "نیازمند تثبیت", cls: "warn" }
+            : { label: "اولویت مرور", cls: "bad" };
+        return `
+          <div class="topic-row">
+            <div class="card-row">
+              <div>
+                <strong>${esc(t)}</strong>
+                <span class="badge ${level.cls}" style="margin-right:8px;">${level.label}</span>
+              </div>
+              <span class="tnum"><strong>${toFaDigits(pct)}%</strong> (${toFaDigits(v.correct)} صحیح / ${toFaDigits(v.wrong)} غلط / ${toFaDigits(v.blank)} نزده)</span>
+            </div>
+            <div class="bar-bg"><div class="bar-fill ${level.cls}" style="width:${Math.max(4, Math.min(100, pct))}%"></div></div>
+          </div>`;
+      })
       .join("");
 
     kv.innerHTML = `
-      <div class="card">
-        <h2 class="card-title">🎓 کارنامه هوشمند — ${esc(res.student_name)}</h2>
-        <p class="card-sub">${esc(res.exam_title)}</p>
-        <div class="grid">
-          <div class="stat-box"><div class="num">${Number(s.percentage)}%</div><div>درصد کنکوری</div></div>
-          <div class="stat-box"><div class="num">${Number(s.estimated_taraz)}</div><div>تراز تخمینی</div></div>
-          <div class="stat-box"><div class="num">${Number(s.rank)} از ${Number(s.participants)}</div><div>رتبه زنده</div></div>
-          <div class="stat-box"><div class="num">${s.correct}✓ / ${s.wrong}✗ / ${s.blank}⚪</div><div>صحیح / غلط / نزده</div></div>
+      <div class="karnameh-hero">
+        <div>
+          <h2>کارنامه تحلیلی آزمون — ${esc(res.student_name)}</h2>
+          <p>${esc(res.exam_title)}</p>
         </div>
-        ${topicsHtml}
-        <div class="btn-group mt-12 no-print">
-          <button class="btn" data-action="print-karnameh">🖨️ چاپ / ذخیره PDF کارنامه</button>
-          <button class="btn secondary" data-action="exit-exam">بازگشت به آزمون‌ها</button>
+        <div class="btn-group no-print">
+          <button class="btn secondary sm" data-action="print-karnameh">
+            <svg class="ic ic-sm"><use href="#i-print"/></svg>
+            <span>چاپ / PDF کارنامه</span>
+          </button>
+          <button class="btn secondary sm" data-action="exit-exam">بازگشت به آزمون‌ها</button>
         </div>
       </div>
+
+      <div class="kpi-grid">
+        <div class="stat-box accent">
+          <div class="num">${toFaDigits(Number(s.estimated_taraz))}</div>
+          <div class="stat-lbl">تراز تخمینی</div>
+        </div>
+        <div class="stat-box ok">
+          <div class="num">${toFaDigits(Number(s.percentage))}%</div>
+          <div class="stat-lbl">درصد کل کنکوری</div>
+        </div>
+        <div class="stat-box">
+          <div class="num">${toFaDigits(Number(s.rank))} از ${toFaDigits(Number(s.participants))}</div>
+          <div class="stat-lbl">رتبه زنده در آزمون</div>
+        </div>
+        <div class="stat-box warn">
+          <div class="num">${toFaDigits(s.correct)} / ${toFaDigits(s.wrong)} / ${toFaDigits(s.blank)}</div>
+          <div class="stat-lbl">صحیح / غلط / نزده</div>
+        </div>
+      </div>
+
       <div class="card">
-        <h3 class="card-title">پاسخنامه تشریحی</h3>
-        ${(res.review || [])
-          .map((r, i) => {
-            const cls = r.status === "correct" ? "st-ok" : r.status === "wrong" ? "st-bad" : "st-warn";
-            const lbl = r.status === "correct" ? "صحیح" : r.status === "wrong" ? "غلط" : "نزده";
-            return `
-            <div class="review-item">
-              <strong>سوال ${i + 1} (${esc(r.topic)})</strong> —
-              وضعیت: <span class="${cls}">${lbl}</span> | گزینه صحیح: ${Number(r.correct_index) + 1}
-              <div class="card-sub">${esc(r.explanation || "")}</div>
-            </div>`;
-          })
-          .join("")}
+        <h3 class="card-title">کارنامه مبحث‌بندی و تحلیل تسلط</h3>
+        <div class="mt-8">${topicsHtml || '<p class="card-sub">تفکیک مبحثی ثبت نشده است.</p>'}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-row">
+          <h3 class="card-title">پاسخنامه تشریحی و کارنامه اشتباهات</h3>
+          <div id="karnamehFilterPills" class="topic-pills no-print">
+            <button class="pill active" data-action="filter-review" data-status="all">همه (${toFaDigits((res.review || []).length)})</button>
+            <button class="pill" data-action="filter-review" data-status="wrong">غلط‌ها (${toFaDigits(s.wrong)})</button>
+            <button class="pill" data-action="filter-review" data-status="blank">نزده‌ها (${toFaDigits(s.blank)})</button>
+            <button class="pill" data-action="filter-review" data-status="correct">صحیح‌ها (${toFaDigits(s.correct)})</button>
+          </div>
+        </div>
+        <div id="karnamehReviewContainer" class="mt-12">
+          ${renderKarnamehReviewList(res.review, "all")}
+        </div>
       </div>`;
+
     renderMath(kv);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  // ---- LESSONS (Range-Streaming Video Player + Zero-Bandwidth Aparat/Arvan Embed) ----
-  function renderVideoEmbed(rawUrl) {
-    const url = safeHref(rawUrl);
-    if (url === "#") return "";
-    // Aparat embed (zero S3 bandwidth!)
-    const aparatMatch = url.match(/aparat\.com\/v\/([a-zA-Z0-9_-]+)/i);
-    if (aparatMatch) {
-      const vid = encodeURIComponent(aparatMatch[1]);
-      return `<div class="video-wrap"><iframe class="video-iframe" src="https://www.aparat.com/video/video/embed/videohash/${vid}/vt/frame" allowfullscreen loading="lazy"></iframe></div>`;
+  function filterKarnamehReview(status) {
+    if (!lastKarnamehRes) return;
+    activeReviewFilter = status;
+    document.querySelectorAll("#karnamehFilterPills .pill").forEach((p) => {
+      p.classList.toggle("active", p.dataset.status === status);
+    });
+    const box = $("karnamehReviewContainer");
+    if (box) {
+      box.innerHTML = renderKarnamehReviewList(lastKarnamehRes.review, status);
+      renderMath(box);
     }
-    // ArvanCloud player embed
-    if (/player\.arvancloud\.ir/i.test(url)) {
-      return `<div class="video-wrap"><iframe class="video-iframe" src="${esc(url)}" allowfullscreen loading="lazy"></iframe></div>`;
-    }
-    // Direct MP4/WebM/M4V from B2/R2/Arvan S3 -> preload="metadata" downloads 0 MB until Play & uses HTTP 206 Range streaming!
-    if (/\.(mp4|webm|m4v)(\?|$)/i.test(url)) {
-      return `<div class="video-wrap"><video class="video-player" controls preload="metadata" playsinline src="${esc(url)}"></video></div>`;
-    }
-    return "";
   }
 
+  // ---- LESSONS API ----
   async function loadLessons() {
-    const box = $("lessonsGrid");
     try {
       const data = await apiFetch("/api/lessons");
-      const lessons = data.lessons || [];
-      if (!lessons.length) {
-        box.innerHTML = '<div class="card">هنوز تدریسی منتشر نشده است.</div>';
-        return;
-      }
-      box.innerHTML = lessons
-        .map(
-          (l) => `
-          <div class="card">
-            <span class="badge">#${esc(l.topic)}</span>
-            <h3 class="mt-12">${esc(l.title)}</h3>
-            <p class="card-sub">${esc(l.description)}</p>
-            ${renderVideoEmbed(l.video_url)}
-            <div class="btn-group">
-              <a class="btn" href="${esc(safeHref(l.video_url))}" target="_blank" rel="noopener noreferrer">▶️ باز کردن ویدیو</a>
-              ${
-                l.pdf_url
-                  ? `<a class="btn secondary" href="${esc(safeHref(l.pdf_url))}" target="_blank" rel="noopener noreferrer">📄 دانلود جزوه PDF</a>`
-                  : ""
-              }
-            </div>
-          </div>`
-        )
-        .join("");
+      renderLessonsList(data.lessons || []);
     } catch (e) {
-      box.innerHTML = `<div class="card msg err">${esc(e.message)}</div>`;
+      if ($("lessonsGrid")) $("lessonsGrid").innerHTML = `<div class="card msg err">${esc(e.message)}</div>`;
     }
   }
 
@@ -600,7 +902,7 @@
       const me = await apiFetch("/api/auth/me");
       $("adminLoginCard").classList.add("hidden");
       $("adminDashboard").classList.remove("hidden");
-      $("ownerLabel").textContent = `مالک تاییدشده: ${me.owner.sub} | نشست: ${String(me.owner.sid).slice(0, 8)}...`;
+      $("ownerLabel").textContent = `مدرس تاییدشده: ${me.owner.sub} • شناسه نشست: ${String(me.owner.sid).slice(0, 8)}`;
       $("defaultPassAlert").classList.toggle("hidden", !me.default_password_warning);
       loadStorageStatus();
       loadSubmissions();
@@ -608,6 +910,7 @@
       loadVaultQuota();
       loadAccessCodes();
       loadAdminVaultVideos();
+      loadAdminContentLists();
     } catch {
       $("adminLoginCard").classList.remove("hidden");
       $("adminDashboard").classList.add("hidden");
@@ -646,6 +949,66 @@
     checkAdminSession();
   }
 
+  async function loadAdminContentLists() {
+    const exBox = $("adminExamsListBox");
+    const lsBox = $("adminLessonsListBox");
+    if (exBox) {
+      try {
+        const d = await apiFetch("/api/exams");
+        const list = d.exams || [];
+        exBox.innerHTML = list.length
+          ? `<h4>آزمون‌های منتشرشده</h4><table><thead><tr><th>عنوان آزمون</th><th>مدت</th><th>تعداد سوال</th><th>عملیات</th></tr></thead><tbody>
+              ${list
+                .map(
+                  (ex) => `<tr>
+                    <td>${esc(ex.title)}</td>
+                    <td class="tnum">${toFaDigits(ex.duration_minutes)} دقیقه</td>
+                    <td class="tnum">${toFaDigits((ex.questions || []).length)}</td>
+                    <td><button class="btn danger sm" data-action="delete-exam" data-id="${esc(ex.id)}">حذف</button></td>
+                  </tr>`
+                )
+                .join("")}</tbody></table>`
+          : "";
+      } catch {}
+    }
+    if (lsBox) {
+      try {
+        const d = await apiFetch("/api/lessons");
+        const list = d.lessons || [];
+        lsBox.innerHTML = list.length
+          ? `<h4>تدریس‌ها و جزوات منتشرشده</h4><table><thead><tr><th>عنوان</th><th>مبحث</th><th>عملیات</th></tr></thead><tbody>
+              ${list
+                .map(
+                  (l) => `<tr>
+                    <td>${esc(l.title)}</td>
+                    <td>${esc(l.topic)}</td>
+                    <td><button class="btn danger sm" data-action="delete-lesson" data-id="${esc(l.id)}">حذف</button></td>
+                  </tr>`
+                )
+                .join("")}</tbody></table>`
+          : "";
+      } catch {}
+    }
+  }
+
+  async function deleteExamById(id) {
+    if (!confirm("این آزمون و کارنامه‌های آن به‌طور کامل حذف شود؟")) return;
+    try {
+      await apiFetch(`/api/exams/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadExams();
+      loadAdminContentLists();
+    } catch (e) { alert(e.message); }
+  }
+
+  async function deleteLessonById(id) {
+    if (!confirm("این تدریس/جزوه از سایت حذف شود؟")) return;
+    try {
+      await apiFetch(`/api/lessons/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadLessons();
+      loadAdminContentLists();
+    } catch (e) { alert(e.message); }
+  }
+
   async function loadSecurityPanel() {
     const sessBox = $("activeSessionsTable");
     const auditBox = $("auditLogsTable");
@@ -659,7 +1022,7 @@
           ${sessions
             .map(
               (s) => `<tr>
-                <td>${esc(s.id.slice(0, 8))}</td>
+                <td><code>${esc(s.id.slice(0, 8))}</code></td>
                 <td><code>${esc(s.ip_hash)}</code></td>
                 <td>${esc((s.user_agent || "").slice(0, 42))}</td>
                 <td>${esc(new Date(s.last_used_at).toLocaleString("fa-IR"))}</td>
@@ -692,11 +1055,8 @@
     try {
       const st = await apiFetch("/api/storage/status");
       box.innerHTML = `
-        <p>دیتابیس Edge: <strong>Cloudflare D1 (${esc(st.d1_quota_note)})</strong><br/>
-        مجموع فضای فایل S3 متصل: <strong>${Number(st.total_pool_quota_gb)} گیگابایت</strong> | مصرف ثبت‌شده: <strong>${Number(
-          st.total_used_mb
-        )} مگابایت</strong></p>
-        <div class="grid">
+        <p class="card-sub">دیتابیس: <strong>Cloudflare D1</strong> &nbsp;|&nbsp; مجموع ظرفیت متصل: <strong>${toFaDigits(Number(st.total_pool_quota_gb))} گیگابایت</strong> &nbsp;|&nbsp; مصرف ثبت‌شده: <strong>${toFaDigits(Number(st.total_used_mb))} مگابایت</strong></p>
+        <div class="grid-2 mt-12">
           ${
             st.nodes.length
               ? st.nodes
@@ -704,29 +1064,24 @@
                     (n) => `
                 <div class="stat-box right">
                   <strong>${esc(n.provider)}</strong>
-                  <div class="card-sub">باکت: ${esc(n.bucket)} | ظرفیت: ${Number(n.quota_gb)} GB</div>
-                  <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(
-                    100,
-                    Number(n.usage_percent)
-                  )}%"></div></div>
-                  <small>${Number(n.used_mb)} MB (${Number(n.file_count)} فایل)</small>
+                  <div class="card-sub">مقصد: ${esc(n.bucket)} • ظرفیت: ${toFaDigits(Number(n.quota_gb))} GB</div>
+                  <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, Number(n.usage_percent))}%"></div></div>
+                  <small class="card-sub">${toFaDigits(Number(n.used_mb))} MB (${toFaDigits(Number(n.file_count))} فایل)</small>
                 </div>`
                   )
                   .join("")
-              : '<div class="msg warn">هنوز باکت S3 (Backblaze B2 / ابرآروان / R2) متصل نشده است.</div>'
+              : '<div class="msg warn">هنوز فضای ذخیره‌سازی متصل نشده است.</div>'
           }
         </div>`;
       const sel = $("cloudTargetNode");
       if (sel) {
         const cur = sel.value;
         sel.innerHTML =
-          '<option value="">انتخاب هوشمند (باکت دارای فضای خالی بیشتر)</option>' +
+          '<option value="">انتخاب هوشمند</option>' +
           (st.nodes || [])
             .map(
               (n) =>
-                `<option value="${esc(n.name)}">${esc(n.provider)} — ${esc(n.bucket)} (${Number(
-                  n.free_gb ?? n.quota_gb
-                )} GB خالی)</option>`
+                `<option value="${esc(n.name)}">${esc(n.provider)} — ${esc(n.bucket)}</option>`
             )
             .join("");
         if (cur) sel.value = cur;
@@ -736,13 +1091,11 @@
     }
   }
 
-  let activeMultipart = null;
-
   async function cancelActiveUpload() {
     if (!activeMultipart) return;
     activeMultipart.cancelled = true;
     const snap = { ...activeMultipart };
-    $("uploadMsg").innerHTML = '<div class="msg warn">در حال لغو آپلود و پاک‌سازی تکه‌های ناقص روی فضای ابری...</div>';
+    $("uploadMsg").innerHTML = '<div class="msg warn">در حال لغو آپلود و پاک‌سازی تکه‌های ناقص...</div>';
     try {
       if (snap.uploadId && snap.node && snap.objectKey) {
         await apiFetch("/api/storage/multipart/abort", {
@@ -761,17 +1114,13 @@
   async function uploadSinglePartWithRetry(url, blob, partNumber, maxRetries = 4) {
     let attempt = 0;
     while (attempt < maxRetries) {
-      if (activeMultipart?.cancelled) throw new Error("آپلود توسط شما لغو شد.");
+      if (activeMultipart?.cancelled) throw new Error("آپلود لغو شد.");
       attempt++;
       try {
         const res = await fetch(url, { method: "PUT", body: blob });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const etag = res.headers.get("ETag") || res.headers.get("etag");
-        if (!etag) {
-          throw new Error(
-            'مرورگر نتوانست هدر ETag را بخواند؛ در تنظیمات CORS باکت باید ExposeHeaders: ["ETag"] اضافه شود.'
-          );
-        }
+        if (!etag) throw new Error('هدر ETag در CORS باکت تنظیم نشده است.');
         return { partNumber, etag };
       } catch (err) {
         if (attempt >= maxRetries || activeMultipart?.cancelled) throw err;
@@ -792,34 +1141,27 @@
 
     if (!f) return alert("ابتدا یک فایل انتخاب کنید.");
     resBox.innerHTML = "";
-
     const sizeMb = (f.size / (1024 * 1024)).toFixed(1);
-    const tipBanner =
-      f.size > 120 * 1024 * 1024
-        ? `<div class="msg warn">💡 فایل شما ${sizeMb} مگابایت است. برای مصرف ۴ تا ۶ برابر کمتر از ترافیک، قبل از آپلود می‌توانید فایل را روی اسکریپت <code>tools/optimize-video.bat</code> بکشید تا با حفظ کیفیت و فعال‌سازی FastStart فشرده شود.</div>`
-        : "";
-
     uploadBtn.disabled = true;
+
     try {
-      // Small files (<= 15 MB): single fast upload via Worker
       if (f.size <= 15 * 1024 * 1024) {
-        msg.innerHTML = `<div class="msg ok">در حال آپلود سریع (${sizeMb} MB)...</div>`;
+        msg.innerHTML = `<div class="msg ok">در حال آپلود فایل (${sizeMb} MB)...</div>`;
         const fd = new FormData();
         fd.append("file", f);
         fd.append("folder", folder);
         if (preferredNode) fd.append("preferred_node", preferredNode);
         const data = await apiFetch("/api/storage/upload", { method: "POST", body: fd });
         const u = data.uploaded;
-        msg.innerHTML = `<div class="msg ok">✅ فایل در ${esc(u.provider)} ذخیره شد!</div>`;
-        resBox.innerHTML = `<label>لینک مستقیم فایل:</label><input value="${esc(u.url)}" readonly />`;
+        msg.innerHTML = `<div class="msg ok">فایل با موفقیت در ${esc(u.provider)} ذخیره شد.</div>`;
+        resBox.innerHTML = `<label>لینک مستقیم فایل:</label><input dir="ltr" value="${esc(u.url)}" readonly />`;
         loadStorageStatus();
         return;
       }
 
-      // Large files (> 15 MB, up to 5 GB — e.g. 300 MB videos): Parallel S3 Multipart Engine
       progBox.classList.remove("hidden");
       cancelBtn.classList.remove("hidden");
-      msg.innerHTML = `${tipBanner}<div class="msg ok">در حال آماده‌سازی جلسه آپلود قطعه‌ای (${sizeMb} MB)...</div>`;
+      msg.innerHTML = `<div class="msg ok">در حال آماده‌سازی آپلود قطعه‌ای (${sizeMb} MB)...</div>`;
 
       const init = await apiFetch("/api/storage/multipart/init", {
         method: "POST",
@@ -859,7 +1201,6 @@
       };
       updateProgress();
 
-      // Batch-fetch presigned URLs (25 parts per API call -> only 2 Worker calls for a 300 MB video!)
       const urlMap = new Map();
       for (let start = 1; start <= partCount; start += 25) {
         const batchNums = [];
@@ -877,7 +1218,6 @@
         for (const item of signed.urls || []) urlMap.set(item.part_number, item.url);
       }
 
-      // Upload 3 parts concurrently with per-part retry
       let nextPart = 1;
       const CONCURRENCY = 3;
       const workerLoop = async () => {
@@ -896,9 +1236,9 @@
       };
 
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, partCount) }, workerLoop));
-      if (activeMultipart.cancelled) throw new Error("آپلود توسط شما لغو شد.");
+      if (activeMultipart.cancelled) throw new Error("آپلود لغو شد.");
 
-      $("uploadPctText").textContent = "99% — در حال اتصال نهایی تکه‌ها روی فضای ابری...";
+      $("uploadPctText").textContent = "99% — تکمیل نهایی...";
       const done = await apiFetch("/api/storage/multipart/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -914,14 +1254,12 @@
         }),
       });
 
-      $("uploadPctText").textContent = "100% ✅";
+      $("uploadPctText").textContent = "100%";
       $("uploadBarFill").style.width = "100%";
       const u = done.uploaded;
-      msg.innerHTML = `<div class="msg ok">✅ ویدیوی حجیم (${sizeMb} MB) با موفقیت در ${esc(u.provider)} ذخیره شد!</div>`;
-      resBox.innerHTML = `<label>لینک مستقیم استریم (کپی کنید و در فرم انتشار تدریس بگذارید):</label><input value="${esc(u.url)}" readonly />`;
-      if ($("lVideo") && folder === "videos" && !$("lVideo").value.trim()) {
-        $("lVideo").value = u.url;
-      }
+      msg.innerHTML = `<div class="msg ok">فایل (${sizeMb} MB) با موفقیت در ${esc(u.provider)} ذخیره شد.</div>`;
+      resBox.innerHTML = `<label>لینک مستقیم فایل:</label><input dir="ltr" value="${esc(u.url)}" readonly />`;
+      if ($("lVideo") && folder === "videos" && !$("lVideo").value.trim()) $("lVideo").value = u.url;
       loadStorageStatus();
     } catch (e) {
       if (activeMultipart && !activeMultipart.cancelled && activeMultipart.uploadId) {
@@ -941,7 +1279,7 @@
     try {
       const qs = JSON.parse($("eQuestions").value);
       if (!Array.isArray(qs) || !qs.length) throw new Error("آرایه سوالات خالی است.");
-      box.innerHTML = `<small>پیش‌نمایش زنده سوال ۱ از ${qs.length}:</small><p>${esc(qs[0].text)}</p>`;
+      box.innerHTML = `<small class="card-sub">پیش‌نمایش سوال ۱ از ${toFaDigits(qs.length)}:</small><p class="mt-8 mb-0">${esc(qs[0].text)}</p>`;
       renderMath(box);
     } catch (e) {
       box.innerHTML = `<small class="st-bad">خطای فرمت JSON: ${esc(e.message)}</small>`;
@@ -962,10 +1300,9 @@
           description: $("lDesc").value.trim(),
         }),
       });
-      msg.innerHTML = '<div class="msg ok">✅ تدریس منتشر شد و کش Edge بروزرسانی شد.</div>';
-      loadLessons();
-    refreshStudentSession();
-    loadVaultVideos();
+      msg.innerHTML = '<div class="msg ok">تدریس جدید با موفقیت منتشر شد.</div>';
+      await loadLessons();
+      loadAdminContentLists();
       loadSecurityPanel();
     } catch (e) {
       msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
@@ -987,8 +1324,9 @@
           questions,
         }),
       });
-      msg.innerHTML = '<div class="msg ok">✅ آزمون با موفقیت منتشر شد و کش Edge بروزرسانی شد.</div>';
-      loadExams();
+      msg.innerHTML = '<div class="msg ok">آزمون جدید با موفقیت منتشر شد.</div>';
+      await loadExams();
+      loadAdminContentLists();
       loadSecurityPanel();
     } catch (e) {
       msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
@@ -1006,15 +1344,15 @@
       }
       box.innerHTML = `
         <table>
-          <thead><tr><th>دانش‌آموز</th><th>درصد</th><th>تراز</th><th>صحیح/غلط/نزده</th><th>تاریخ</th></tr></thead>
+          <thead><tr><th>داوطلب</th><th>درصد</th><th>تراز</th><th>صحیح / غلط / نزده</th><th>تاریخ</th></tr></thead>
           <tbody>
             ${rows
               .map(
                 (r) => `<tr>
-                  <td>${esc(r.student_name)}</td>
-                  <td><strong>${Number(r.percentage)}%</strong></td>
-                  <td>${Number(r.estimated_taraz)}</td>
-                  <td>${r.correct_count} / ${r.wrong_count} / ${r.blank_count}</td>
+                  <td><strong>${esc(r.student_name)}</strong></td>
+                  <td class="tnum"><strong>${toFaDigits(Number(r.percentage))}%</strong></td>
+                  <td class="tnum">${toFaDigits(Number(r.estimated_taraz))}</td>
+                  <td class="tnum">${toFaDigits(r.correct_count)} / ${toFaDigits(r.wrong_count)} / ${toFaDigits(r.blank_count)}</td>
                   <td>${esc(new Date(r.created_at).toLocaleDateString("fa-IR"))}</td>
                 </tr>`
               )
@@ -1032,19 +1370,14 @@
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `mathlab-enterprise-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `mathlab-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
     } catch (e) {
       alert(e.message);
     }
   }
 
-
-  // ==================== ENCRYPTED HLS VIDEO VAULT (v5) ====================
-  const DEVICE_ID_KEY = "mathlab_device_fingerprint_v5";
-  let activeHlsInstance = null;
-  let watermarkTimer = null;
-
+  // ==================== ENCRYPTED HLS VIDEO VAULT ====================
   function getStableDeviceId() {
     let id = localStorage.getItem(DEVICE_ID_KEY);
     if (!id) {
@@ -1061,18 +1394,25 @@
       const unlockBox = $("studentUnlockBox");
       const activeBox = $("studentActiveBox");
       const info = $("studentActiveInfo");
+      const sideTitle = $("sidePassTitle");
+      const sideSub = $("sidePassSub");
+
       if (data.unlocked && data.student) {
-        badge.textContent = "دسترسی باز شد ✅";
+        badge.textContent = "اشتراک فعال";
         badge.className = "badge ok";
         unlockBox.classList.add("hidden");
         activeBox.classList.remove("hidden");
         const expDate = new Date(data.student.expires_at * 1000).toLocaleDateString("fa-IR");
-        info.textContent = `دانش‌آموز: ${data.student.student_name} (${data.student.code_preview}) • اعتبار تا ${expDate}`;
+        info.textContent = `${data.student.student_name} (${data.student.code_preview}) • اعتبار تا ${expDate}`;
+        if (sideTitle) sideTitle.textContent = data.student.student_name;
+        if (sideSub) sideSub.textContent = `اشتراک فعال تا ${expDate}`;
       } else {
-        badge.textContent = "قفل (نیازمند کد اشتراک)";
+        badge.textContent = "نیازمند کد اشتراک دوره";
         badge.className = "badge warn";
         unlockBox.classList.remove("hidden");
         activeBox.classList.add("hidden");
+        if (sideTitle) sideTitle.textContent = "وضعیت اشتراک دوره";
+        if (sideSub) sideSub.textContent = "مهمان (آزمون‌ها و تدریس‌های رایگان)";
       }
     } catch {}
   }
@@ -1089,7 +1429,7 @@
         body: JSON.stringify({ access_code: code, device_id: getStableDeviceId() }),
       });
       $("studentCodeInput").value = "";
-      msg.innerHTML = `<div class="msg ok">✅ خوش آمدید ${esc(res.student_name)}! قفل ویدیوها روی این دستگاه باز شد.</div>`;
+      msg.innerHTML = `<div class="msg ok">خوش آمدید ${esc(res.student_name)}؛ دسترسی کلاس‌های دوره روی این دستگاه فعال شد.</div>`;
       await refreshStudentSession();
       await loadVaultVideos();
     } catch (err) {
@@ -1098,46 +1438,18 @@
   }
 
   async function handleStudentLogout() {
-    try {
-      await apiFetch("/api/student/logout", { method: "POST" });
-    } catch {}
+    try { await apiFetch("/api/student/logout", { method: "POST" }); } catch {}
     closeVaultPlayer();
     await refreshStudentSession();
     await loadVaultVideos();
   }
 
   async function loadVaultVideos() {
-    const box = $("vaultVideosGrid");
-    if (!box) return;
     try {
       const data = await apiFetch("/api/vault/videos");
-      const vids = data.videos || [];
-      if (!vids.length) {
-        box.innerHTML =
-          '<div class="card">هنوز ویدیوی رمزنگاری‌شده‌ای در گاوصندوق منتشر نشده است. با ابزار <code>tools/lock-and-upload.bat</code> اولین ویدیوی قفل‌دار AES-128 را آپلود کنید.</div>';
-        return;
-      }
-      box.innerHTML = vids
-        .map((v) => {
-          const mins = v.duration_seconds ? `${Math.max(1, Math.round(v.duration_seconds / 60))} دقیقه` : "";
-          return `
-            <div class="card">
-              <div class="card-row">
-                <span class="badge">#${esc(v.topic)}</span>
-                <span class="badge ${v.is_locked ? (v.can_play ? "ok" : "warn") : "ok"}">
-                  ${v.is_locked ? (v.can_play ? "🔓 قفل باز (AES-128)" : "🔒 قفل‌دار") : "رایگان (AES-128)"}
-                </span>
-              </div>
-              <h3 class="mt-12">${esc(v.title)}</h3>
-              <p class="card-sub">${esc(v.description || "")} ${mins ? `• ${mins}` : ""} • ${Number(v.size_mb)} MB</p>
-              <button class="btn full ${v.can_play ? "" : "secondary"}" data-action="play-vault" data-id="${esc(v.id)}">
-                ${v.can_play ? "▶️ پخش امن رمزگشایی‌شده" : "🔐 نیاز به کد اشتراک"}
-              </button>
-            </div>`;
-        })
-        .join("");
+      renderVaultVideosList(data.videos || []);
     } catch (e) {
-      box.innerHTML = `<div class="card msg err">${esc(e.message)}</div>`;
+      if ($("vaultVideosGrid")) $("vaultVideosGrid").innerHTML = `<div class="card msg err">${esc(e.message)}</div>`;
     }
   }
 
@@ -1182,8 +1494,8 @@
         method: "POST",
       });
       card.classList.remove("hidden");
-      $("vaultPlayerTitle").textContent = `🔐 ${sess.title}`;
-      statusEl.textContent = "در حال دریافت کلید رمزگشایی AES-128 از Edge KMS...";
+      $("vaultPlayerTitle").textContent = sess.title;
+      statusEl.textContent = "در حال آماده‌سازی پخش اختصاصی...";
       startMovingWatermark(sess.watermark);
       card.scrollIntoView({ behavior: "smooth", block: "start" });
 
@@ -1195,27 +1507,24 @@
           enableWorker: true,
           lowLatencyMode: false,
           xhrSetup: (xhr, url) => {
-            if (url.startsWith(window.location.origin)) {
-              xhr.withCredentials = true;
-            }
+            if (url.startsWith(window.location.origin)) xhr.withCredentials = true;
           },
         });
         activeHlsInstance = hls;
         hls.loadSource(sess.playlist_url);
         hls.attachMedia(vEl);
         hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-          statusEl.textContent = "✅ پخش رمزنگاری‌شده AES-128 فعال است (لینک‌های کپی‌شده خارج از این دستگاه کار نمی‌کنند).";
+          statusEl.textContent = "پخش امن اختصاصی فعال است.";
           vEl.play().catch(() => {});
         });
         hls.on(window.Hls.Events.ERROR, (_, errData) => {
           if (errData.fatal) {
-            statusEl.textContent = `خطا در پخش رمزنگاری‌شده (${errData.details}). در صورت انقضای نشست، دوباره روی پخش بزنید.`;
+            statusEl.textContent = `خطا در پخش ویدیو (${errData.details}). لطفاً دوباره تلاش کنید.`;
           }
         });
       } else if (vEl.canPlayType("application/vnd.apple.mpegurl")) {
-        // Native iOS / Safari HLS (automatically sends same-origin HttpOnly ml_student cookie!)
         vEl.src = sess.playlist_url;
-        statusEl.textContent = "✅ پخش بومی رمزنگاری‌شده Safari/iOS فعال است.";
+        statusEl.textContent = "پخش بومی Safari/iOS فعال است.";
         vEl.play().catch(() => {});
       } else {
         statusEl.textContent = "مرورگر شما از پخش HLS پشتیبانی نمی‌کند؛ لطفاً از Chrome، Edge یا Safari استفاده کنید.";
@@ -1225,8 +1534,7 @@
     }
   }
 
-  // ---- OWNER: 100GB/MO QUOTA & ACCESS CODE MANAGER ----
-
+  // ---- OWNER: QUOTA, VAULT MANAGER & ACCESS CODES ----
   async function loadAdminVaultVideos() {
     const box = $("adminVaultListBox");
     if (!box) return;
@@ -1238,18 +1546,18 @@
         return;
       }
       box.innerHTML = `
-        <h4 class="mt-12">ویدیوهای موجود روی فضای ابری شناور (حذف = آزادسازی فوری فضا):</h4>
+        <h4 class="mt-16">ویدیوهای ثبت‌شده در دوره‌ها</h4>
         <table>
-          <thead><tr><th>عنوان</th><th>شارد / ابر</th><th>حجم</th><th>قفل</th><th>عملیات</th></tr></thead>
+          <thead><tr><th>عنوان</th><th>فضای ذخیره</th><th>حجم</th><th>دسترسی</th><th>عملیات</th></tr></thead>
           <tbody>
             ${vids
               .map(
                 (v) => `<tr>
-                  <td>${esc(v.title)}</td>
+                  <td><strong>${esc(v.title)}</strong></td>
                   <td>${esc(v.provider)}</td>
-                  <td>${Number(v.size_mb)} MB</td>
-                  <td>${v.is_locked ? "🔒 قفل‌دار" : "رایگان"}</td>
-                  <td><button class="btn danger sm" data-action="purge-vault-video" data-id="${esc(v.id)}">🗑️ حذف و آزادسازی فضا</button></td>
+                  <td class="tnum">${toFaDigits(Number(v.size_mb))} MB</td>
+                  <td><span class="badge ${v.is_locked ? "warn" : "ok"}">${v.is_locked ? "اشتراکی" : "رایگان"}</span></td>
+                  <td><button class="btn danger sm" data-action="purge-vault-video" data-id="${esc(v.id)}">حذف و آزادسازی فضا</button></td>
                 </tr>`
               )
               .join("")}
@@ -1259,15 +1567,16 @@
   }
 
   async function purgeVaultVideo(id) {
-    if (!confirm("این ویدیو از دیتابیس و تکه‌های آن از فضای ابری حذف شود تا فضا برای ماه بعد آزاد شود؟")) return;
+    if (!confirm("این ویدیو از سایت و تکه‌های آن از فضای ذخیره حذف شود؟")) return;
     try {
       const res = await apiFetch(`/api/vault/admin/videos/${encodeURIComponent(id)}?purge_cloud=true`, {
         method: "DELETE",
       });
-      alert(`✅ حذف شد! حدود ${res.freed_mb} MB فضا آزاد شد (${res.purged_segments} تکه از فضای ابری پاک شد).`);
+      alert(`حذف شد؛ حدود ${res.freed_mb} MB آزاد شد (${res.purged_segments} تکه پاک شد).`);
       loadVaultQuota();
       loadStorageStatus();
       loadVaultVideos();
+      loadAdminVaultVideos();
     } catch (e) {
       alert(e.message);
     }
@@ -1281,21 +1590,20 @@
       const m = data.monthly;
       box.innerHTML = `
         <div class="card-row">
-          <strong>مصرف آپلود ماه ${esc(m.month)}: ${Number(m.used_gb)} GB از ${Number(m.quota_gb)} GB (${Number(m.video_count)} ویدیو)</strong>
-          <span class="badge ok">باقی‌مانده: ${Number(m.remaining_gb)} GB</span>
+          <strong>مصرف آپلود ماه ${esc(m.month)}: ${toFaDigits(Number(m.used_gb))} از ${toFaDigits(Number(m.quota_gb))} گیگابایت (${toFaDigits(Number(m.video_count))} ویدیو)</strong>
+          <span class="badge ok">باقی‌مانده: ${toFaDigits(Number(m.remaining_gb))} GB</span>
         </div>
         <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, Number(m.usage_percent))}%"></div></div>
-        <div class="grid mt-12">
+        <div class="grid-2 mt-12">
           ${(data.shards || [])
             .map(
               (s) => `
             <div class="stat-box right">
               <strong>${esc(s.provider)}</strong>
-              <div class="card-sub">شارد: <code>${esc(s.name)}</code> | خالی: ${Number(s.free_gb)} GB از ${Number(s.quota_gb)} GB</div>
-              <small>${s.public_fast_mode ? "⚡ حالت تحویل سریع Ciphertext" : "🔐 حالت امضای SigV4 خصوصی"}</small>
+              <div class="card-sub">شناسه: <code>${esc(s.name)}</code> • باقی‌مانده: ${toFaDigits(Number(s.free_gb))} از ${toFaDigits(Number(s.quota_gb))} GB</div>
             </div>`
             )
-            .join("") || '<div class="msg warn">هنوز شارد S3 متصل نشده است.</div>'}
+            .join("") || '<div class="msg warn">هنوز فضایی متصل نشده است.</div>'}
         </div>`;
     } catch (e) {
       box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
@@ -1325,19 +1633,21 @@
                   ? '<span class="badge warn">منقضی</span>'
                   : '<span class="badge ok">فعال</span>';
                 return `<tr>
-                  <td>${esc(c.student_name)}</td>
+                  <td><strong>${esc(c.student_name)}</strong></td>
                   <td><code>${esc(c.code_preview)}</code></td>
                   <td>${esc(c.allowed_scope)}</td>
-                  <td>${Number(c.active_devices)} / ${Number(c.max_devices)}</td>
+                  <td class="tnum">${toFaDigits(Number(c.active_devices))} / ${toFaDigits(Number(c.max_devices))}</td>
                   <td>${esc(new Date(c.expires_at * 1000).toLocaleDateString("fa-IR"))}</td>
                   <td>
-                    ${statusBadge}
-                    ${
-                      !c.revoked
-                        ? `<button class="btn secondary sm" data-action="reset-code-devices" data-id="${esc(c.id)}">ریست دستگاه</button>
-                           <button class="btn danger sm" data-action="revoke-code" data-id="${esc(c.id)}">مسدود</button>`
-                        : ""
-                    }
+                    <div class="btn-group">
+                      ${statusBadge}
+                      ${
+                        !c.revoked
+                          ? `<button class="btn secondary sm" data-action="reset-code-devices" data-id="${esc(c.id)}">ریست دستگاه</button>
+                             <button class="btn danger sm" data-action="revoke-code" data-id="${esc(c.id)}">مسدود</button>`
+                          : ""
+                      }
+                    </div>
                   </td>
                 </tr>`;
               })
@@ -1366,7 +1676,7 @@
         }),
       });
       const c = data.code;
-      msg.innerHTML = '<div class="msg ok">✅ کد اشتراک اختصاصی صادر شد! این کد فقط یک‌بار کامل نمایش داده می‌شود:</div>';
+      msg.innerHTML = '<div class="msg ok">کد اشتراک صادر شد؛ این کد فقط همین یک‌بار کامل نمایش داده می‌شود:</div>';
       resBox.innerHTML = `<div class="code-pill">${esc(c.plain_code)}</div>`;
       $("acStudent").value = "";
       loadAccessCodes();
@@ -1386,14 +1696,27 @@
     loadAccessCodes();
   }
 
-  // ---- GLOBAL EVENT DELEGATION (ZERO INLINE ONCLICK) ----
+  // ---- GLOBAL EVENT DELEGATION (STRICT CSP: ZERO INLINE JS) ----
   document.addEventListener("click", (e) => {
+    const adminSecBtn = e.target.closest("[data-admin-sec]");
+    if (adminSecBtn) return showAdminSection(adminSecBtn.dataset.adminSec);
+
     const btn = e.target.closest("[data-action], [data-tab]");
     if (!btn) return;
     if (btn.dataset.tab) return showTab(btn.dataset.tab);
+
     switch (btn.dataset.action) {
+      case "toggle-theme": return toggleTheme();
+      case "filter-exam-topic":
+        examTopicFilter = btn.dataset.topic || "all";
+        return renderExamsList(examsCache);
+      case "filter-lesson-topic":
+        lessonTopicFilter = btn.dataset.topic || "all";
+        return renderLessonsAndVaultFiltered();
+      case "filter-review": return filterKarnamehReview(btn.dataset.status || "all");
       case "start-exam": return startExam(btn.dataset.id);
       case "pick-opt": return pickOpt(btn.dataset.qid, Number(btn.dataset.oi));
+      case "jump-q": return jumpToQuestion(btn.dataset.qid);
       case "exit-exam": return exitExam();
       case "submit-exam": return submitCurrentExam(false);
       case "print-karnameh": return window.print();
@@ -1408,6 +1731,8 @@
       case "cancel-upload": return cancelActiveUpload();
       case "publish-lesson": return publishLesson();
       case "publish-exam": return publishExam();
+      case "delete-exam": return deleteExamById(btn.dataset.id);
+      case "delete-lesson": return deleteLessonById(btn.dataset.id);
       case "play-vault": return playVaultVideo(btn.dataset.id);
       case "close-vault-player": return closeVaultPlayer();
       case "student-logout": return handleStudentLogout();
@@ -1423,9 +1748,8 @@
   function updateOfflineIndicator() {
     const b = $("cloudBadge");
     if (!b) return;
-    if (navigator.onLine) {
-      b.classList.add("hidden");
-    } else {
+    if (navigator.onLine) b.classList.add("hidden");
+    else {
       b.textContent = "حالت آفلاین";
       b.classList.remove("hidden");
     }
@@ -1437,7 +1761,7 @@
   });
   window.addEventListener("offline", updateOfflineIndicator);
 
-  // Hidden owner shortcuts: Ctrl+Shift+A (Desktop) + 5 rapid taps on brand logo (Mobile)
+  // Hidden owner shortcut: Ctrl+Shift+A
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
       e.preventDefault();
@@ -1446,18 +1770,37 @@
   });
 
   window.addEventListener("DOMContentLoaded", () => {
+    // Apply saved theme immediately (defaults to clean academic light mode)
+    let savedTheme = "light";
+    try { savedTheme = localStorage.getItem(THEME_KEY) || "light"; } catch {}
+    applyTheme(savedTheme);
+
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
+
     $("adminLoginForm").addEventListener("submit", doOwnerLogin);
     $("studentUnlockForm").addEventListener("submit", handleStudentUnlock);
     $("studentName").addEventListener("input", saveDraft);
     $("eQuestions").addEventListener("input", previewExamJson);
 
+    if ($("examSearchInput")) {
+      $("examSearchInput").addEventListener("input", (e) => {
+        examSearchQuery = e.target.value || "";
+        renderExamsList(examsCache);
+      });
+    }
+    if ($("lessonSearchInput")) {
+      $("lessonSearchInput").addEventListener("input", (e) => {
+        lessonSearchQuery = e.target.value || "";
+        renderLessonsAndVaultFiltered();
+      });
+    }
+
+    // Hidden mobile/desktop owner shortcut: 5 rapid taps on brand logo
     let logoTaps = 0;
     let logoTimer = null;
-    const brandEl = document.querySelector(".brand");
-    if (brandEl) {
+    document.querySelectorAll("[data-brand-trigger]").forEach((brandEl) => {
       brandEl.addEventListener("click", () => {
         logoTaps++;
         clearTimeout(logoTimer);
@@ -1468,34 +1811,37 @@
           logoTimer = setTimeout(() => { logoTaps = 0; }, 1500);
         }
       });
-    }
+    });
 
     updateOfflineIndicator();
     setPendingQueue(getPendingQueue());
     if (window.location.hash === "#admin") showTab("admin");
 
-    // 1) 0ms INSTANT HYDRATE from localStorage cache (zero waiting screen!)
+    // 1) 0ms INSTANT HYDRATE from localStorage
     try {
       const cached = JSON.parse(localStorage.getItem(BOOT_CACHE_KEY) || "null");
       if (cached) {
         renderExamsList(cached.exams);
-        renderLessonsList(cached.lessons);
-        renderVaultVideosList(cached.vault_videos);
+        vaultVideosCache = cached.vault_videos || [];
+        lessonsCache = cached.lessons || [];
+        renderLessonsAndVaultFiltered();
       }
     } catch {}
 
-    // 2) Load Persian font asynchronously AFTER first paint (never blocks rendering!)
+    // 2) Load Vazirmatn Variable Font asynchronously (single compact WOFF2, never blocks FCP!)
     loadStylesheetAsync(
-      "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css",
-      "vazirmatn-css"
+      "https://cdn.jsdelivr.net/npm/@fontsource-variable/vazirmatn@5.3.0/index.min.css",
+      "vazirmatn-var-css"
     );
 
     // 3) Single parallel Edge-cached /api/bootstrap + silent student session check
     apiFetch("/api/bootstrap")
       .then((boot) => {
         renderExamsList(boot.exams);
-        renderLessonsList(boot.lessons);
-        renderVaultVideosList(boot.vault_videos);
+        vaultVideosCache = boot.vault_videos || [];
+        lessonsCache = boot.lessons || [];
+        renderLessonsAndVaultFiltered();
+
         if (boot.turnstile_enabled && boot.turnstile_site_key) {
           turnstileSiteKey = boot.turnstile_site_key;
           loadTurnstileScript(turnstileSiteKey);
@@ -1515,7 +1861,6 @@
         if (!examsCache.length) loadExams();
       });
 
-    // Check student license cookie silently in parallel; if unlocked, refresh personalized vault play flags
     apiFetch("/api/student/me")
       .then((st) => {
         if (st && st.unlocked) {
