@@ -18,6 +18,7 @@ import { fulfillPaidOrder, getPaymentSettings } from "./payments.js";
 import { killSwitchFraudOrder, unbanStudentPhone, upgradeProvisionalToFull } from "./antifraud.js";
 import { normalizeIranPhone } from "./accounts.js";
 import { recordAudit } from "./security.js";
+import { handleTelegramAdminChatReply } from "./chat.js";
 
 export const TG_APPROVAL_DEFAULTS = {
   tg_approval_enabled: true,
@@ -417,8 +418,73 @@ export async function handleTelegramWebhookUpdate(request, env, db, ctx, meta) {
       }
     }
 
-    // Authorized Admin Commands & Pure-Telegram Bank Text Reconciliation
+    // Authorized Admin Commands, Two-Way LiveChat Reply & Bank Text Reconciliation
     if (isAuthorizedAdminChat(chatId, settings, env) && isAuthorizedAdminChat(fromId, settings, env)) {
+      // 1) Instant Two-Way LiveChat Reply via Swipe/Reply on any forwarded chat notification!
+      if (msg.reply_to_message && text && !text.startsWith("/")) {
+        const rep = await handleTelegramAdminChatReply(db, {
+          replyToMsgId: Number(msg.reply_to_message.message_id || 0),
+          replyToText: String(msg.reply_to_message.text || msg.reply_to_message.caption || ""),
+          explicitShortCode: "",
+          replyText: text,
+          adminLabel: "پشتیبانی مثلب",
+        });
+        if (rep.matched) {
+          await tgBotApi(token, "sendMessage", {
+            chat_id: chatId,
+            reply_to_message_id: msg.message_id,
+            text: `✅ پاسخ شما برای <b>${escapeHtml(rep.visitor_name)}</b> (<code>${escapeHtml(rep.short_code)}</code>) در چت زنده سایت ارسال شد.`,
+            parse_mode: "HTML",
+          });
+          return new Response("OK", { status: 200 });
+        }
+      }
+
+      // 2) Direct `/reply CH-XXXXX <message>` command
+      const directReplyMatch = text.match(/^\/reply\s+(CH[-_][A-Z0-9]{4,8})\s+([\s\S]+)$/i);
+      if (directReplyMatch) {
+        const rep = await handleTelegramAdminChatReply(db, {
+          replyToMsgId: 0,
+          replyToText: "",
+          explicitShortCode: directReplyMatch[1],
+          replyText: directReplyMatch[2],
+          adminLabel: "پشتیبانی مثلب",
+        });
+        await tgBotApi(token, "sendMessage", {
+          chat_id: chatId,
+          text: rep.matched
+            ? `✅ پاسخ برای <b>${escapeHtml(rep.visitor_name)}</b> (<code>${escapeHtml(rep.short_code)}</code>) در سایت نمایش داده شد.`
+            : `❌ گفتگویی با کد <code>${escapeHtml(directReplyMatch[1])}</code> پیدا نشد.`,
+          parse_mode: "HTML",
+        });
+        return new Response("OK", { status: 200 });
+      }
+
+      // 3) `/chats` command -> Lists active open live chats
+      if (text === "/chats") {
+        const { results } = await db
+          .prepare(
+            `SELECT short_code, visitor_name, visitor_phone, unread_admin, last_message_preview
+             FROM chat_sessions WHERE status = 'open'
+             ORDER BY unread_admin DESC, last_message_at DESC LIMIT 10`
+          )
+          .all();
+        const rows = results || [];
+        if (!rows.length) {
+          await tgBotApi(token, "sendMessage", { chat_id: chatId, text: "✅ هیچ گفتگوی باز فعالی در چت سایت وجود ندارد." });
+        } else {
+          const lines = [`💬 <b>گفتگوهای باز چت زنده سایت:</b>`, ``];
+          for (const r of rows) {
+            const unread = Number(r.unread_admin || 0) > 0 ? ` 🔴 (${r.unread_admin} جدید)` : "";
+            lines.push(`• <code>${escapeHtml(r.short_code)}</code> — <b>${escapeHtml(r.visitor_name)}</b> (<code>${escapeHtml(r.visitor_phone)}</code>)${unread}`);
+            if (r.last_message_preview) lines.push(`  <i>«${escapeHtml(r.last_message_preview.slice(0, 70))}»</i>`);
+          }
+          lines.push(``, `برای پاسخ سریع: روی پیام دانش‌آموز Reply بزنید یا بنویسید: <code>/reply CH-XXXXX متن پاسخ</code>`);
+          await tgBotApi(token, "sendMessage", { chat_id: chatId, text: lines.join("
+"), parse_mode: "HTML" });
+        }
+        return new Response("OK", { status: 200 });
+      }
       if (text === "/pending") {
         const { results } = await db
           .prepare(
@@ -496,6 +562,7 @@ export async function handleTelegramWebhookUpdate(request, env, db, ctx, meta) {
             `🛡 <b>مرکز فرماندهی امن مثلب (v8.4) آماده است.</b>`,
             ``,
             `• /pending — سفارش‌های موقت و در انتظار`,
+            `• /chats — لیست گفتگوهای باز چت زنده سایت`,
             `• /stats — آمار فروش و امنیت`,
             `• <code>/unban 0912...</code> — رفع مسدودیت شماره`,
             `• <b>تایید خودکار با فوروارد متن بانک:</b> هر پیام واریز بلوبانک/بانک را به همینجا بفرستید تا سفارش هم‌مبلغش خودکار تایید نهایی شود.`,
@@ -621,6 +688,22 @@ export async function handleTelegramWebhookUpdate(request, env, db, ctx, meta) {
       await editOriginalMessage(
         `✅ <b>تست دکمه شیشه‌ای با موفقیت انجام شد!</b>\nتمامی لایه‌های امنیتی (Secret Token، ضدبازپخش update_id و لیست سیاه ضدتقلب) فعال هستند.`
       );
+      return new Response("OK", { status: 200 });
+    }
+
+    const chatCloseMatch = data.match(/^chat:close:(CH-[A-Z0-9]{4,8})$/i);
+    if (chatCloseMatch) {
+      const scode = chatCloseMatch[1].toUpperCase();
+      await db
+        .prepare("UPDATE chat_sessions SET status = 'closed', unread_admin = 0 WHERE short_code = ?")
+        .bind(scode)
+        .run();
+      await tgBotApi(token, "answerCallbackQuery", {
+        callback_query_id: cqId,
+        text: `🔒 گفتگوی ${scode} بسته شد.`,
+        show_alert: false,
+      });
+      await editOriginalMessage(`🔒 <b>گفتگوی چت زنده <code>${escapeHtml(scode)}</code> بسته شد.</b>`);
       return new Response("OK", { status: 200 });
     }
 

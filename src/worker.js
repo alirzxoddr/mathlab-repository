@@ -118,6 +118,15 @@ import {
   unbanStudentPhone,
   upgradeProvisionalToFull,
 } from "./antifraud.js";
+import {
+  generateChatShortCode,
+  generateChatToken,
+  getChatSettings,
+  hashChatToken,
+  pushChatMessageToAdminTelegram,
+  saveChatSettings,
+  verifyVisitorChatSession,
+} from "./chat.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -339,6 +348,36 @@ const SCHEMA_STATEMENTS = [
     UNIQUE(entry_type, entry_value)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_blacklist_lookup ON fraud_blacklist (entry_type, entry_value)`,
+  `CREATE TABLE IF NOT EXISTS chat_sessions (
+    id TEXT PRIMARY KEY,
+    short_code TEXT UNIQUE NOT NULL,
+    session_token_hash TEXT UNIQUE NOT NULL,
+    user_id TEXT,
+    visitor_name TEXT NOT NULL,
+    visitor_phone TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT 'پشتیبانی آنلاین',
+    status TEXT NOT NULL DEFAULT 'open',
+    unread_admin INTEGER NOT NULL DEFAULT 0,
+    unread_visitor INTEGER NOT NULL DEFAULT 0,
+    last_message_preview TEXT NOT NULL DEFAULT '',
+    last_message_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    sender_name TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    attachment_url TEXT NOT NULL DEFAULT '',
+    tg_msg_id INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_msg_sess_id ON chat_messages (session_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_msg_tg ON chat_messages (tg_msg_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_sess_status_last ON chat_sessions (status, last_message_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_sess_phone ON chat_sessions (visitor_phone)`,
 ];
 
 let schemaReady = false;
@@ -576,7 +615,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v8.4.1-pure-telegram-fortress",
+          engine: "mathlab-enterprise-v8.5-livechat-pro",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -608,6 +647,7 @@ export default {
       pathname.startsWith("/api/account") ||
       pathname.startsWith("/api/payments") ||
       pathname.startsWith("/api/telegram") ||
+      pathname.startsWith("/api/chat") ||
       pathname.startsWith("/api/storage") ||
       pathname.startsWith("/api/vault") ||
       pathname.startsWith("/api/student") ||
@@ -877,7 +917,7 @@ export default {
           db.prepare("SELECT * FROM courses WHERE status = 'published' ORDER BY featured DESC, created_at DESC LIMIT 100"),
         ]);
 
-        const payInfo = await getPaymentSettings(db, env);
+        const [payInfo, chatConfig] = await Promise.all([getPaymentSettings(db, env), getChatSettings(db)]);
         const exams = (exRes.results || []).map((r) => mapExamRow(r, true));
         const lessons = (lsRes.results || []).map(mapLessonRow);
         const courses = (coRes.results || []).map(mapCourseRow);
@@ -903,6 +943,7 @@ export default {
               lessons,
               courses,
               payment_config: payInfo.publicConfig,
+              chat_config: chatConfig,
               vault_videos: vaultVideos,
               turnstile_enabled: Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY),
               turnstile_site_key: (env.TURNSTILE_SITE_KEY || "").trim() || null,
@@ -3973,6 +4014,428 @@ export default {
         return withBookmark(reply({ removed: bid }));
       }
 
+
+      // ==================== NATIVE LIVE SUPPORT CHAT & ADMIN INBOX (v8.5) ====================
+      if (pathname === "/api/chat/config" && method === "GET") {
+        const cfg = await getChatSettings(db);
+        return withBookmark(reply({ chat_config: cfg }));
+      }
+
+      // Start or resume visitor live chat session (auto-recognizes logged-in students!)
+      if (pathname === "/api/chat/start" && method === "POST") {
+        const rl = await checkRateLimit(db, `chatstart:${ipHash}`, 15, 300, 300);
+        if (!rl.allowed) return reply({ detail: "تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره تلاش کنید." }, 429);
+
+        const body = await readJsonWithLimit(request, 8192);
+        const loggedUser = await verifyUserSession(request, env, db);
+        const topic = String(body.topic || "پشتیبانی آنلاین").trim().slice(0, 80) || "پشتیبانی آنلاین";
+
+        // 1) Try resuming existing open session from header token or logged-in user
+        const existing = await verifyVisitorChatSession(request, env, db, loggedUser);
+        if (existing && existing.status === "open") {
+          const { results } = await db
+            .prepare(
+              `SELECT id, sender, sender_name, body, attachment_url, created_at
+               FROM chat_messages WHERE session_id = ? ORDER BY id ASC LIMIT 120`
+            )
+            .bind(existing.id)
+            .all();
+
+          // If logged-in user resumed without local token, issue a fresh token for this browser
+          let issuedToken = "";
+          if (!request.headers.get("X-Chat-Token")) {
+            issuedToken = generateChatToken();
+            const tokHash = await hashChatToken(env, issuedToken);
+            await db
+              .prepare("UPDATE chat_sessions SET session_token_hash = ? WHERE id = ?")
+              .bind(tokHash, existing.id)
+              .run();
+          }
+
+          return withBookmark(
+            reply({
+              session: {
+                id: existing.id,
+                short_code: existing.short_code,
+                visitor_name: existing.visitor_name,
+                visitor_phone: existing.visitor_phone,
+                topic: existing.topic,
+                status: existing.status,
+              },
+              ...(issuedToken ? { chat_token: issuedToken } : {}),
+              messages: results || [],
+            })
+          );
+        }
+
+        const visitorName = loggedUser
+          ? loggedUser.full_name
+          : String(body.name || "").trim().slice(0, 80) || "دانش‌آموز مهمان";
+        const visitorPhone = loggedUser
+          ? loggedUser.phone
+          : normalizeIranPhone(body.phone || "");
+
+        if (!isValidIranPhone(visitorPhone)) {
+          return reply({ detail: "لطفاً شماره موبایل معتبر وارد کنید (مثلاً 09123456789)." }, 400);
+        }
+
+        const bl = await checkFraudBlacklist(db, visitorPhone, ipHash);
+        if (bl) {
+          return reply({ detail: "امکان شروع گفتگو برای این شماره وجود ندارد." }, 403);
+        }
+
+        const sessionId = crypto.randomUUID();
+        const shortCode = generateChatShortCode();
+        const rawToken = generateChatToken();
+        const tokenHash = await hashChatToken(env, rawToken);
+        const nowIso = new Date().toISOString();
+        const chatCfg = await getChatSettings(db);
+
+        const greetingText = chatCfg.chat_online
+          ? `سلام ${visitorName} عزیز! 👋 گفتگوی شما با کد ${shortCode} باز شد. سوالت رو بنویس (یا عکس بفرست) تا سریع پاسخ بدیم.`
+          : chatCfg.chat_offline_note || `سلام ${visitorName} عزیز! پیامت رو بنویس تا به محض آنلاین شدن پاسخ بدیم.`;
+
+        await db.batch([
+          db
+            .prepare(
+              `INSERT INTO chat_sessions (
+                id, short_code, session_token_hash, user_id, visitor_name, visitor_phone,
+                topic, status, unread_admin, unread_visitor, last_message_preview, last_message_at, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, ?, ?)`
+            )
+            .bind(
+              sessionId,
+              shortCode,
+              tokenHash,
+              loggedUser ? loggedUser.id : null,
+              visitorName,
+              visitorPhone,
+              topic,
+              `شروع گفتگو: ${topic}`,
+              nowIso,
+              nowIso
+            ),
+          db
+            .prepare(
+              `INSERT INTO chat_messages (session_id, sender, sender_name, body, attachment_url, tg_msg_id, created_at)
+               VALUES (?, 'system', 'پشتیبانی مثلب', ?, '', 0, ?)`
+            )
+            .bind(sessionId, greetingText, nowIso),
+        ]);
+
+        const { results } = await db
+          .prepare(
+            "SELECT id, sender, sender_name, body, attachment_url, created_at FROM chat_messages WHERE session_id = ? ORDER BY id ASC"
+          )
+          .bind(sessionId)
+          .all();
+
+        return withBookmark(
+          reply(
+            {
+              session: {
+                id: sessionId,
+                short_code: shortCode,
+                visitor_name: visitorName,
+                visitor_phone: visitorPhone,
+                topic,
+                status: "open",
+              },
+              chat_token: rawToken,
+              messages: results || [],
+            },
+            201
+          )
+        );
+      }
+
+      // Ultra-fast delta cursor poll for visitor messages (`?after_id=N`)
+      if (pathname === "/api/chat/messages" && method === "GET") {
+        const loggedUser = await verifyUserSession(request, env, db);
+        const sess = await verifyVisitorChatSession(request, env, db, loggedUser);
+        if (!sess) return reply({ active: false, messages: [] }, 200);
+
+        const afterId = Math.max(0, Math.floor(Number(url.searchParams.get("after_id") || 0)));
+        const markRead = url.searchParams.get("read") === "1";
+
+        const { results } = await db
+          .prepare(
+            `SELECT id, sender, sender_name, body, attachment_url, created_at
+             FROM chat_messages
+             WHERE session_id = ? AND id > ?
+             ORDER BY id ASC LIMIT 60`
+          )
+          .bind(sess.id, afterId)
+          .all();
+
+        if (markRead && Number(sess.unread_visitor || 0) > 0) {
+          ctx.waitUntil(
+            db.prepare("UPDATE chat_sessions SET unread_visitor = 0 WHERE id = ?").bind(sess.id).run()
+          );
+        }
+
+        return withBookmark(
+          reply({
+            active: true,
+            session: {
+              id: sess.id,
+              short_code: sess.short_code,
+              visitor_name: sess.visitor_name,
+              visitor_phone: sess.visitor_phone,
+              topic: sess.topic,
+              status: sess.status,
+              unread_visitor: markRead ? 0 : Number(sess.unread_visitor || 0),
+            },
+            messages: results || [],
+          })
+        );
+      }
+
+      // Send a new visitor chat message (stores in D1 + bridges live to Owner Telegram!)
+      if (pathname === "/api/chat/messages" && method === "POST") {
+        const rl = await checkRateLimit(db, `chatmsg:${ipHash}`, 25, 60, 120);
+        if (!rl.allowed) return reply({ detail: "سرعت ارسال پیام بیش از حد مجاز است؛ چند ثانیه صبر کنید." }, 429);
+
+        const loggedUser = await verifyUserSession(request, env, db);
+        const sess = await verifyVisitorChatSession(request, env, db, loggedUser);
+        if (!sess) return reply({ detail: "ابتدا گفتگو را شروع کنید." }, 401);
+
+        const body = await readJsonWithLimit(request, 16384);
+        const text = String(body.body || "").trim().slice(0, 1500);
+        const attachmentUrl = body.attachment_url ? assertSafeHttpUrl(body.attachment_url, true) || "" : "";
+        if (!text && !attachmentUrl) {
+          return reply({ detail: "متن پیام یا تصویر پیوست نمی‌تواند خالی باشد." }, 400);
+        }
+
+        const nowIso = new Date().toISOString();
+        const preview = text ? text.slice(0, 120) : "🖼 تصویر ارسال شد";
+
+        const ins = await db
+          .prepare(
+            `INSERT INTO chat_messages (session_id, sender, sender_name, body, attachment_url, tg_msg_id, created_at)
+             VALUES (?, 'visitor', ?, ?, ?, 0, ?)`
+          )
+          .bind(sess.id, sess.visitor_name, text, attachmentUrl, nowIso)
+          .run();
+
+        const msgId = Number(ins?.meta?.last_row_id || 0);
+        await db
+          .prepare(
+            `UPDATE chat_sessions
+             SET status = 'open',
+                 unread_admin = unread_admin + 1,
+                 last_message_preview = ?,
+                 last_message_at = ?
+             WHERE id = ?`
+          )
+          .bind(preview, nowIso, sess.id)
+          .run();
+
+        // Push to Teacher's Telegram asynchronously via waitUntil for 0ms reply latency to student!
+        ctx.waitUntil(
+          (async () => {
+            try {
+              const payInfo = await getPaymentSettings(db, env);
+              const tg = await pushChatMessageToAdminTelegram(env, db, payInfo.settings, sess, text, attachmentUrl);
+              if (tg.tgMsgId && msgId > 0) {
+                await db
+                  .prepare("UPDATE chat_messages SET tg_msg_id = ? WHERE id = ?")
+                  .bind(tg.tgMsgId, msgId)
+                  .run();
+              }
+            } catch {}
+          })()
+        );
+
+        return withBookmark(
+          reply(
+            {
+              message: {
+                id: msgId,
+                sender: "visitor",
+                sender_name: sess.visitor_name,
+                body: text,
+                attachment_url: attachmentUrl,
+                created_at: nowIso,
+              },
+            },
+            201
+          )
+        );
+      }
+
+      // Upload image attachment inside Live Chat (<= 5 MB, verified Magic Bytes -> Telegram Vault)
+      if (pathname === "/api/chat/upload" && method === "POST") {
+        const rl = await checkRateLimit(db, `chatup:${ipHash}`, 8, 300, 300);
+        if (!rl.allowed) return reply({ detail: "تعداد آپلود تصویر بیش از حد مجاز است." }, 429);
+
+        const loggedUser = await verifyUserSession(request, env, db);
+        const sess = await verifyVisitorChatSession(request, env, db, loggedUser);
+        if (!sess) return reply({ detail: "ابتدا گفتگو را شروع کنید." }, 401);
+
+        const tgCfg = getTelegramConfig(env);
+        if (!tgCfg.enabled) return reply({ detail: "ارسال تصویر فعلاً غیرفعال است." }, 400);
+
+        const form = await request.formData();
+        const file = form.get("file");
+        if (!file || typeof file === "string") return reply({ detail: "تصویری انتخاب نشده است." }, 400);
+
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (bytes.byteLength > 5 * 1024 * 1024) {
+          return reply({ detail: "حجم تصویر نباید بیشتر از ۵ مگابایت باشد." }, 413);
+        }
+        const forensics = inspectReceiptImageBinary(bytes, file.type || "");
+        if (!forensics.validMagic) {
+          return reply({ detail: "فقط تصاویر معتبر JPEG، PNG یا WebP مجاز هستند." }, 400);
+        }
+
+        const mediaId = crypto.randomUUID();
+        const tgRes = await uploadBlobToTelegram(
+          env,
+          bytes,
+          `chat_${sess.short_code}_${Date.now()}.jpg`,
+          `پیوست چت ${sess.short_code} — ${sess.visitor_name}`
+        );
+        const fileUrl = `${url.origin}/api/tg-file/${encodeURIComponent(mediaId)}`;
+        await db
+          .prepare(
+            `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url)
+             VALUES (?, ?, 'chat-attachments', 'Telegram Encrypted Vault', 'telegram-private-channel', ?, ?, ?, ?)`
+          )
+          .bind(
+            mediaId,
+            file.name || "chat-image.jpg",
+            `${tgRes.file_id}|${tgRes.token_index}|${tgRes.message_id}`,
+            tgRes.size_bytes,
+            forensics.detectedType || "image/jpeg",
+            fileUrl
+          )
+          .run();
+
+        return withBookmark(reply({ attachment_url: fileUrl }));
+      }
+
+      // ---- OWNER LIVE INBOX APIs ----
+      if (pathname === "/api/admin/chat/sessions" && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const { results } = await db
+          .prepare(
+            `SELECT id, short_code, visitor_name, visitor_phone, topic, status,
+                    unread_admin, unread_visitor, last_message_preview, last_message_at, created_at
+             FROM chat_sessions
+             ORDER BY unread_admin DESC, last_message_at DESC LIMIT 100`
+          )
+          .all();
+        const totalUnread = (results || []).reduce((acc, r) => acc + Number(r.unread_admin || 0), 0);
+        return withBookmark(reply({ sessions: results || [], total_unread: totalUnread }));
+      }
+
+      const adminChatMsgMatch = pathname.match(/^\/api\/admin\/chat\/sessions\/([^/]+)\/messages$/);
+      if (adminChatMsgMatch && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const sid = decodeURIComponent(adminChatMsgMatch[1]);
+        const afterId = Math.max(0, Math.floor(Number(url.searchParams.get("after_id") || 0)));
+
+        const sess = await db.prepare("SELECT * FROM chat_sessions WHERE id = ?").bind(sid).first();
+        if (!sess) return reply({ detail: "گفتگو یافت نشد." }, 404);
+
+        const { results } = await db
+          .prepare(
+            `SELECT id, sender, sender_name, body, attachment_url, created_at
+             FROM chat_messages WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT 120`
+          )
+          .bind(sid, afterId)
+          .all();
+
+        if (Number(sess.unread_admin || 0) > 0) {
+          await db.prepare("UPDATE chat_sessions SET unread_admin = 0 WHERE id = ?").bind(sid).run();
+        }
+        return withBookmark(reply({ session: sess, messages: results || [] }));
+      }
+
+      const adminChatReplyMatch = pathname.match(/^\/api\/admin\/chat\/sessions\/([^/]+)\/reply$/);
+      if (adminChatReplyMatch && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const sid = decodeURIComponent(adminChatReplyMatch[1]);
+        const sess = await db.prepare("SELECT * FROM chat_sessions WHERE id = ?").bind(sid).first();
+        if (!sess) return reply({ detail: "گفتگو یافت نشد." }, 404);
+
+        const body = await readJsonWithLimit(request, 16384);
+        const text = String(body.body || "").trim().slice(0, 2000);
+        if (!text) return reply({ detail: "متن پاسخ خالی است." }, 400);
+
+        const nowIso = new Date().toISOString();
+        const ins = await db
+          .prepare(
+            `INSERT INTO chat_messages (session_id, sender, sender_name, body, attachment_url, tg_msg_id, created_at)
+             VALUES (?, 'admin', 'پشتیبانی مثلب', ?, '', 0, ?)`
+          )
+          .bind(sid, text, nowIso)
+          .run();
+
+        await db
+          .prepare(
+            `UPDATE chat_sessions
+             SET status = 'open',
+                 unread_admin = 0,
+                 unread_visitor = unread_visitor + 1,
+                 last_message_preview = ?,
+                 last_message_at = ?
+             WHERE id = ?`
+          )
+          .bind(text.slice(0, 120), nowIso, sid)
+          .run();
+
+        return withBookmark(
+          reply(
+            {
+              message: {
+                id: Number(ins?.meta?.last_row_id || 0),
+                sender: "admin",
+                sender_name: "پشتیبانی مثلب",
+                body: text,
+                attachment_url: "",
+                created_at: nowIso,
+              },
+            },
+            201
+          )
+        );
+      }
+
+      const adminChatStatusMatch = pathname.match(/^\/api\/admin\/chat\/sessions\/([^/]+)\/status$/);
+      if (adminChatStatusMatch && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const sid = decodeURIComponent(adminChatStatusMatch[1]);
+        const body = await readJsonWithLimit(request, 4096);
+        const nextStatus = body.status === "closed" ? "closed" : "open";
+        await db
+          .prepare("UPDATE chat_sessions SET status = ?, unread_admin = 0 WHERE id = ?")
+          .bind(nextStatus, sid)
+          .run();
+        return withBookmark(reply({ updated: true, status: nextStatus }));
+      }
+
+      if (pathname === "/api/admin/chat/settings" && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const cfg = await getChatSettings(db);
+        return withBookmark(reply({ settings: cfg }));
+      }
+
+      if (pathname === "/api/admin/chat/settings" && method === "PUT") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const body = await readJsonWithLimit(request, 32768);
+        const saved = await saveChatSettings(db, body);
+        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
+        return withBookmark(reply({ saved: true, settings: saved }));
+      }
+
       // ==================== FULL JSON BACKUP (OWNER ONLY) ====================
       if (pathname === "/api/admin/backup" && method === "GET") {
         const owner = await verifyOwnerRequest(request, env, db);
@@ -3996,7 +4459,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v8.4.1-pure-telegram-fortress",
+            engine: "mathlab-enterprise-v8.5-livechat-pro",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
