@@ -9,6 +9,7 @@
  */
 
 import { generateAccessCode, hashAccessCode } from "./vault.js";
+import { SMART_C2C_DEFAULTS } from "./smart_c2c.js";
 
 const DEFAULT_SETTINGS = {
   zarinpal_enabled: true,
@@ -21,6 +22,7 @@ const DEFAULT_SETTINGS = {
   card_holder: "",
   card_bank: "",
   card_instructions: "مبلغ دوره را به شماره کارت زیر واریز کرده و کد پیگیری (یا تصویر فیش) را ثبت کنید تا پس از تایید مدرس، کد اشتراک به‌صورت خودکار در پنل شما صادر شود.",
+  ...SMART_C2C_DEFAULTS,
 };
 
 export async function getPaymentSettings(db, env) {
@@ -49,6 +51,8 @@ export async function getPaymentSettings(db, env) {
   const zibalReady = Boolean(cfg.zibal_enabled && (zibalMerchant.length >= 4 || zbSandbox));
   const paypingReady = Boolean(cfg.payping_enabled && paypingToken.length >= 10);
   const cardReady = Boolean(cfg.card_to_card_enabled && cfg.card_number.length >= 12);
+  const smsWebhookSecret = String(env.SMS_WEBHOOK_SECRET || cfg.smart_c2c_secret || "").trim();
+  const smartC2cReady = Boolean(cfg.smart_c2c_enabled && cfg.card_number.length >= 12 && smsWebhookSecret.length >= 12);
 
   return {
     settings: cfg,
@@ -62,9 +66,16 @@ export async function getPaymentSettings(db, env) {
       hasZibalSecret: zibalMerchant.length >= 4,
       hasPaypingSecret: paypingToken.length >= 10,
       hasProxy: Boolean(env.PAYMENT_PROXY_URL),
+      smsWebhookSecret,
+      smsSecretFromEnv: Boolean(String(env.SMS_WEBHOOK_SECRET || "").trim().length >= 12),
+      smartC2cAllowedSenders: String(cfg.smart_c2c_allowed_senders || "").trim(),
+      smartC2cExpiryMinutes: Math.max(10, Math.min(120, Number(cfg.smart_c2c_expiry_minutes || 30))),
     },
     publicConfig: {
       gateways: [
+        ...(smartC2cReady
+          ? [{ id: "smart_c2c", label: "کارت‌به‌کارت هوشمند (تایید خودکار و آنی)", sandbox: false }]
+          : []),
         ...(zarinpalReady
           ? [{ id: "zarinpal", label: zpSandbox ? "زرین‌پال (آزمایشی / Sandbox)" : "درگاه امن زرین‌پال", sandbox: zpSandbox }]
           : []),
@@ -78,8 +89,9 @@ export async function getPaymentSettings(db, env) {
           ? [{ id: "card_to_card", label: "کارت‌به‌کارت مستقیم (تایید مدرس)", sandbox: false }]
           : []),
       ],
-      card_to_card: cardReady
-        ? {
+      card_to_card:
+        cardReady || smartC2cReady
+          ? {
             card_number: cfg.card_number,
             card_holder: cfg.card_holder,
             card_bank: cfg.card_bank,

@@ -95,6 +95,15 @@ import {
   verifyZarinpalPayment,
   verifyZibalPayment,
 } from "./payments.js";
+import {
+  allocateUniquePayableAmount,
+  computeSmsDedupHash,
+  constantTimeSecretMatch,
+  generateWebhookSecret,
+  isSenderAllowed,
+  normalizeSender,
+  parseIranianBankDepositSms,
+} from "./smart_c2c.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -303,6 +312,19 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_orders_user_created ON payment_orders (user_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_auth ON payment_orders (gateway_authority)`,
   `CREATE INDEX IF NOT EXISTS idx_enroll_user ON student_enrollments (user_id, status)`,
+  `CREATE TABLE IF NOT EXISTS sms_webhook_logs (
+    id TEXT PRIMARY KEY,
+    dedup_hash TEXT UNIQUE NOT NULL,
+    sender TEXT NOT NULL DEFAULT '',
+    raw_preview TEXT NOT NULL DEFAULT '',
+    parsed_deposit INTEGER NOT NULL DEFAULT 0,
+    extracted_toman INTEGER NOT NULL DEFAULT 0,
+    matched_order_code TEXT NOT NULL DEFAULT '',
+    result_status TEXT NOT NULL DEFAULT 'ignored',
+    result_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sms_logs_created ON sms_webhook_logs (created_at DESC)`,
 ];
 
 let schemaReady = false;
@@ -311,9 +333,15 @@ async function ensureSchema(env) {
   if (schemaReady || !env.DB) return;
   try {
     await env.DB.batch(SCHEMA_STATEMENTS.map((sql) => env.DB.prepare(sql)));
-    try {
-      await env.DB.prepare("ALTER TABLE submissions ADD COLUMN user_id TEXT").run();
-    } catch {}
+    const safeAlters = [
+      "ALTER TABLE submissions ADD COLUMN user_id TEXT",
+      "ALTER TABLE payment_orders ADD COLUMN payable_amount_toman INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE payment_orders ADD COLUMN unique_offset_toman INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE payment_orders ADD COLUMN expires_at_ts INTEGER NOT NULL DEFAULT 0",
+    ];
+    for (const sql of safeAlters) {
+      try { await env.DB.prepare(sql).run(); } catch {}
+    }
     schemaReady = true;
   } catch (err) {
     console.error("Schema bootstrap error:", err);
@@ -526,7 +554,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v8-academy-commerce",
+          engine: "mathlab-enterprise-v8.1-smart-c2c",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -3029,6 +3057,79 @@ export default {
         const orderCode = `ML-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
         const amountToman = course.effective_price_toman;
 
+        if (gateway === "smart_c2c") {
+          const nowSec = Math.floor(Date.now() / 1000);
+          // Reuse existing unexpired pending_sms order for the same student & course
+          const existingPending = await db
+            .prepare(
+              `SELECT * FROM payment_orders
+               WHERE user_id = ? AND course_id = ? AND gateway = 'smart_c2c'
+                 AND status = 'pending_sms' AND expires_at_ts > ?
+               ORDER BY created_at DESC LIMIT 1`
+            )
+            .bind(user.id, course.id, nowSec + 60)
+            .first();
+
+          if (existingPending && Number(existingPending.payable_amount_toman) > 0) {
+            return withBookmark(
+              reply({
+                mode: "smart_c2c",
+                order_code: existingPending.order_code,
+                base_amount_toman: Number(existingPending.amount_toman),
+                payable_amount_toman: Number(existingPending.payable_amount_toman),
+                payable_amount_rial: Number(existingPending.payable_amount_toman) * 10,
+                unique_offset_toman: Number(existingPending.unique_offset_toman || 0),
+                expires_at_ts: Number(existingPending.expires_at_ts),
+                card: payInfo.publicConfig.card_to_card,
+                status: "pending_sms",
+              })
+            );
+          }
+
+          const { payableAmountToman, offsetToman } = await allocateUniquePayableAmount(db, amountToman);
+          const expiryMin = payInfo.secrets.smartC2cExpiryMinutes || 30;
+          const expiresAtTs = nowSec + expiryMin * 60;
+
+          await db
+            .prepare(
+              `INSERT INTO payment_orders (
+                id, order_code, user_id, course_id, student_name, student_phone,
+                amount_toman, payable_amount_toman, unique_offset_toman, expires_at_ts,
+                gateway, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'smart_c2c', 'pending_sms')`
+            )
+            .bind(
+              orderId,
+              orderCode,
+              user.id,
+              course.id,
+              user.full_name,
+              user.phone,
+              amountToman,
+              payableAmountToman,
+              offsetToman,
+              expiresAtTs
+            )
+            .run();
+
+          return withBookmark(
+            reply(
+              {
+                mode: "smart_c2c",
+                order_code: orderCode,
+                base_amount_toman: amountToman,
+                payable_amount_toman: payableAmountToman,
+                payable_amount_rial: payableAmountToman * 10,
+                unique_offset_toman: offsetToman,
+                expires_at_ts: expiresAtTs,
+                card: payInfo.publicConfig.card_to_card,
+                status: "pending_sms",
+              },
+              201
+            )
+          );
+        }
+
         if (gateway === "card_to_card") {
           if (receiptNote.length < 4 && !receiptUrl) {
             return reply({ detail: "لطفاً کد پیگیری واریز (یا تصویر فیش) را وارد کنید." }, 400);
@@ -3231,6 +3332,318 @@ export default {
           .first();
         if (!row) return reply({ detail: "سفارش مورد نظر یافت نشد." }, 404);
         return withBookmark(reply({ order: row }));
+      }
+
+
+      // ==================== SMART CARD-TO-CARD SMS WEBHOOK & LIVE POLLING (v8.1) ====================
+      // Shared processor used by BOTH live phone webhook AND Admin Simulator
+      const processIncomingBankSms = async (sender, smsBody, isDryRun = false) => {
+        const payInfo = await getPaymentSettings(db, env);
+        const allowCheck = isSenderAllowed(sender, payInfo.secrets.smartC2cAllowedSenders);
+        const parsed = parseIranianBankDepositSms(smsBody);
+        const rawPreview = String(smsBody || "").trim().slice(0, 260);
+        const normSender = normalizeSender(sender) || String(sender || "unknown").slice(0, 40);
+
+        if (!allowCheck) {
+          return {
+            matched: false,
+            status: "rejected_sender",
+            note: `فرستنده (${normSender}) در لیست شماره‌های مجاز بانک نیست.`,
+            parsed,
+          };
+        }
+
+        if (!parsed.isDeposit || !parsed.candidateAmountsToman.length) {
+          return {
+            matched: false,
+            status: "ignored_not_deposit",
+            note: parsed.reason || "پیامک واریز معتبر نبود.",
+            parsed,
+          };
+        }
+
+        // Look up matching unexpired pending_sms order (also allows 10-min grace window after expiry)
+        const nowSec = Math.floor(Date.now() / 1000);
+        const placeholders = parsed.candidateAmountsToman.map(() => "?").join(",");
+        const matchOrder = await db
+          .prepare(
+            `SELECT * FROM payment_orders
+             WHERE status = 'pending_sms'
+               AND gateway = 'smart_c2c'
+               AND payable_amount_toman IN (${placeholders})
+               AND expires_at_ts > ?
+             ORDER BY created_at DESC LIMIT 1`
+          )
+          .bind(...parsed.candidateAmountsToman, nowSec - 600)
+          .first();
+
+        if (!matchOrder) {
+          return {
+            matched: false,
+            status: "unmatched_amount",
+            note: `واریز ${parsed.candidateAmountsToman[0].toLocaleString("en-US")} تومان تشخیص داده شد اما سفارش در انتظار با این مبلغ دقیق پیدا نشد.`,
+            parsed,
+          };
+        }
+
+        if (isDryRun) {
+          return {
+            matched: true,
+            dry_run: true,
+            status: "dry_run_matched",
+            order_code: matchOrder.order_code,
+            student_name: matchOrder.student_name,
+            payable_amount_toman: Number(matchOrder.payable_amount_toman),
+            note: `تطابق موفق (شبیه‌سازی)! سفارش ${matchOrder.order_code} متعلق به ${matchOrder.student_name} آماده تایید خودکار است.`,
+            parsed,
+          };
+        }
+
+        const fulfilled = await fulfillPaidOrder(
+          db,
+          env,
+          matchOrder,
+          `SMS-AUTO:${normSender}:${Number(matchOrder.payable_amount_toman)}`
+        );
+
+        ctx.waitUntil(
+          recordAudit(db, {
+            requestId,
+            actor: "sms_webhook",
+            action: "order.smart_c2c_auto_verified",
+            target: matchOrder.order_code,
+            status: "success",
+            ipHash,
+            userAgent,
+            meta: {
+              sender: normSender,
+              payable_toman: Number(matchOrder.payable_amount_toman),
+              code: fulfilled.issued_code_plain,
+            },
+          })
+        );
+
+        return {
+          matched: true,
+          status: "matched_paid",
+          order_code: matchOrder.order_code,
+          student_name: matchOrder.student_name,
+          issued_code_plain: fulfilled.issued_code_plain,
+          payable_amount_toman: Number(matchOrder.payable_amount_toman),
+          note: `پرداخت سفارش ${matchOrder.order_code} تایید شد و کد اشتراک خودکار صادر گردید.`,
+          parsed,
+        };
+      };
+
+      // PUBLIC WEBHOOK FOR OWNER'S PHONE (iOS Shortcuts / Android SMS Forwarder)
+      if (pathname === "/api/payments/sms-webhook" && method === "POST") {
+        const rl = await checkRateLimit(db, `smswh:${ipHash}`, 60, 60, 60);
+        if (!rl.allowed) return reply({ detail: "تعداد درخواست بیش از حد مجاز است." }, 429);
+
+        const payInfo = await getPaymentSettings(db, env);
+        const expectedSecret = payInfo.secrets.smsWebhookSecret;
+        if (!expectedSecret) {
+          return reply({ detail: "کلید امنیتی وبهوک پیامک هنوز تنظیم نشده است." }, 503);
+        }
+
+        const authHeader = request.headers.get("Authorization") || "";
+        const providedSecret =
+          request.headers.get("X-Webhook-Secret") ||
+          (authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "") ||
+          url.searchParams.get("secret") ||
+          "";
+
+        const secretOk = await constantTimeSecretMatch(expectedSecret, providedSecret);
+        if (!secretOk) {
+          return reply({ detail: "کلید امنیتی وبهوک (Secret) نامعتبر است." }, 401);
+        }
+
+        // Accept JSON, Form-URL-Encoded, or plain text from any iOS Shortcut or Android Forwarder app!
+        const ct = (request.headers.get("Content-Type") || "").toLowerCase();
+        let sender = url.searchParams.get("sender") || url.searchParams.get("from") || "";
+        let smsBody = "";
+
+        if (ct.includes("application/json")) {
+          const j = await readJsonWithLimit(request, 32768);
+          // Support flat JSON & nested { data: [{ body, from }] } structures
+          const firstData = Array.isArray(j.data) ? j.data[0] : j.data;
+          smsBody = String(
+            j.message ?? j.text ?? j.body ?? j.sms ?? j.msg ?? j.content ??
+            firstData?.message ?? firstData?.body ?? firstData?.text ?? ""
+          );
+          sender = String(
+            j.sender ?? j.from ?? j.number ?? j.phone ??
+            firstData?.sender ?? firstData?.from ?? firstData?.number ?? sender
+          );
+        } else if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
+          const fd = await request.formData();
+          smsBody = String(fd.get("message") || fd.get("text") || fd.get("body") || fd.get("sms") || fd.get("msg") || "");
+          sender = String(fd.get("sender") || fd.get("from") || fd.get("number") || sender);
+        } else {
+          smsBody = await request.text();
+        }
+
+        if (!smsBody.trim()) {
+          return reply({ detail: "متن پیامک خالی ارسال شده است." }, 400);
+        }
+
+        const dedupHash = await computeSmsDedupHash(sender, smsBody);
+        const dup = await db
+          .prepare("SELECT matched_order_code, result_status FROM sms_webhook_logs WHERE dedup_hash = ?")
+          .bind(dedupHash)
+          .first();
+        if (dup) {
+          return withBookmark(
+            reply({ ok: true, duplicate: true, status: dup.result_status, order_code: dup.matched_order_code })
+          );
+        }
+
+        const outcome = await processIncomingBankSms(sender, smsBody, false);
+        const extractedToman = Number(outcome.parsed?.candidateAmountsToman?.[0] || 0);
+
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO sms_webhook_logs (
+              id, dedup_hash, sender, raw_preview, parsed_deposit, extracted_toman,
+              matched_order_code, result_status, result_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            dedupHash,
+            String(sender || "").slice(0, 60),
+            String(smsBody || "").trim().slice(0, 260),
+            outcome.parsed?.isDeposit ? 1 : 0,
+            extractedToman,
+            outcome.order_code || "",
+            outcome.status,
+            String(outcome.note || "").slice(0, 260)
+          )
+          .run();
+
+        return withBookmark(
+          reply({
+            ok: true,
+            matched: outcome.matched,
+            status: outcome.status,
+            order_code: outcome.order_code || null,
+            extracted_toman: extractedToman,
+            note: outcome.note,
+          })
+        );
+      }
+
+      // LIVE ORDER STATUS POLL (Student Checkout Modal polls every 5s)
+      const orderStatusMatch = pathname.match(/^\/api\/payments\/orders\/([^/]+)\/status$/);
+      if (orderStatusMatch && method === "GET") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "وارد حساب کاربری شوید." }, 401);
+        const oCode = decodeURIComponent(orderStatusMatch[1]);
+        const row = await db
+          .prepare(
+            `SELECT o.order_code, o.status, o.payable_amount_toman, o.amount_toman,
+                    o.expires_at_ts, o.issued_code_plain, o.gateway_ref_id, c.title AS course_title
+             FROM payment_orders o
+             LEFT JOIN courses c ON c.id = o.course_id
+             WHERE o.order_code = ? AND o.user_id = ?`
+          )
+          .bind(oCode, user.id)
+          .first();
+        if (!row) return reply({ detail: "سفارش پیدا نشد." }, 404);
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const expired =
+          row.status === "pending_sms" &&
+          Number(row.expires_at_ts || 0) > 0 &&
+          Number(row.expires_at_ts) < nowSec;
+
+        return withBookmark(
+          reply({
+            order_code: row.order_code,
+            course_title: row.course_title || "",
+            status: expired ? "expired" : row.status,
+            payable_amount_toman: Number(row.payable_amount_toman || row.amount_toman || 0),
+            expires_at_ts: Number(row.expires_at_ts || 0),
+            remaining_seconds: Math.max(0, Number(row.expires_at_ts || 0) - nowSec),
+            issued_code_plain: row.status === "paid" ? row.issued_code_plain : "",
+            gateway_ref_id: row.gateway_ref_id || "",
+          })
+        );
+      }
+
+      // FALLBACK: Student submits manual receipt/tracking note if bank SMS was delayed
+      const fallbackOrderMatch = pathname.match(/^\/api\/payments\/orders\/([^/]+)\/manual-receipt$/);
+      if (fallbackOrderMatch && method === "POST") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "وارد حساب کاربری شوید." }, 401);
+        const oCode = decodeURIComponent(fallbackOrderMatch[1]);
+        const body = await readJsonWithLimit(request, 8192);
+        const receiptNote = String(body.receipt_note || "").trim().slice(0, 300);
+        const receiptUrl = body.receipt_url ? assertSafeHttpUrl(body.receipt_url, true) || "" : "";
+        if (receiptNote.length < 4 && !receiptUrl) {
+          return reply({ detail: "کد پیگیری یا تصویر فیش را وارد کنید." }, 400);
+        }
+        const row = await db
+          .prepare("SELECT id, status FROM payment_orders WHERE order_code = ? AND user_id = ?")
+          .bind(oCode, user.id)
+          .first();
+        if (!row) return reply({ detail: "سفارش یافت نشد." }, 404);
+        if (row.status === "paid") return reply({ detail: "این سفارش قبلاً تایید شده است!" }, 400);
+
+        await db
+          .prepare("UPDATE payment_orders SET status = 'pending_review', receipt_note = ?, receipt_url = ? WHERE id = ?")
+          .bind(receiptNote, receiptUrl, row.id)
+          .run();
+
+        return withBookmark(
+          reply({
+            updated: true,
+            status: "pending_review",
+            message: "کد پیگیری شما برای بررسی مدرس ثبت شد.",
+          })
+        );
+      }
+
+      // ADMIN: Get Smart C2C SMS Webhook Logs
+      if (pathname === "/api/admin/sms-logs" && method === "GET") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const { results } = await db
+          .prepare("SELECT * FROM sms_webhook_logs ORDER BY created_at DESC LIMIT 30")
+          .all();
+        return withBookmark(reply({ logs: results || [] }));
+      }
+
+      // ADMIN: Test / Simulate any Iranian bank SMS right inside Admin Panel!
+      if (pathname === "/api/admin/sms-simulate" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const body = await readJsonWithLimit(request, 16384);
+        const sender = String(body.sender || "700717").trim();
+        const text = String(body.text || "").trim();
+        const commitMatch = Boolean(body.commit_match);
+        if (!text) return reply({ detail: "متن پیامک نمونه را وارد کنید." }, 400);
+        const outcome = await processIncomingBankSms(sender, text, !commitMatch);
+        return withBookmark(reply({ simulation: outcome }));
+      }
+
+      // ADMIN: Auto-generate a fresh cryptographically strong Webhook Secret
+      if (pathname === "/api/admin/sms-rotate-secret" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const payInfo = await getPaymentSettings(db, env);
+        const newSecret = generateWebhookSecret();
+        const updatedSettings = { ...payInfo.settings, smart_c2c_secret: newSecret };
+        await db
+          .prepare(
+            `INSERT INTO site_settings (key, value_json, updated_at)
+             VALUES ('payment_settings', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+          )
+          .bind(JSON.stringify(updatedSettings))
+          .run();
+        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
+        return withBookmark(reply({ smart_c2c_secret: newSecret }));
       }
 
       // ==================== ADMIN: COURSES, ORDERS, STUDENTS & PAYMENT SETTINGS ====================
@@ -3466,6 +3879,11 @@ export default {
               zibal_merchant_set: payInfo.secrets.hasZibalSecret,
               payping_token_set: payInfo.secrets.hasPaypingSecret,
               proxy_set: payInfo.secrets.hasProxy,
+              sms_secret_from_env: payInfo.secrets.smsSecretFromEnv,
+              sms_webhook_url: `${url.origin}/api/payments/sms-webhook`,
+              sms_webhook_secret_active: payInfo.secrets.smsSecretFromEnv
+                ? "(تنظیم‌شده در Cloudflare Secrets)"
+                : payInfo.settings.smart_c2c_secret || "",
             },
             active_gateways: payInfo.publicConfig.gateways,
           })
@@ -3476,6 +3894,11 @@ export default {
         const owner = await verifyOwnerRequest(request, env, db);
         if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
         const body = await readJsonWithLimit(request, 16384);
+        const existingPay = await getPaymentSettings(db, env);
+        let smartSecret = String(body.smart_c2c_secret ?? existingPay.settings.smart_c2c_secret ?? "").trim().slice(0, 120);
+        if (Boolean(body.smart_c2c_enabled) && smartSecret.length < 12 && !existingPay.secrets.smsSecretFromEnv) {
+          smartSecret = generateWebhookSecret();
+        }
         const clean = {
           zarinpal_enabled: Boolean(body.zarinpal_enabled),
           zarinpal_sandbox: Boolean(body.zarinpal_sandbox),
@@ -3487,6 +3910,10 @@ export default {
           card_holder: String(body.card_holder || "").trim().slice(0, 80),
           card_bank: String(body.card_bank || "").trim().slice(0, 60),
           card_instructions: String(body.card_instructions || "").trim().slice(0, 500),
+          smart_c2c_enabled: Boolean(body.smart_c2c_enabled),
+          smart_c2c_secret: smartSecret,
+          smart_c2c_allowed_senders: String(body.smart_c2c_allowed_senders || "").trim().slice(0, 400),
+          smart_c2c_expiry_minutes: Math.max(10, Math.min(120, Number(body.smart_c2c_expiry_minutes || 30))),
         };
         await db
           .prepare(
@@ -3524,7 +3951,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v8-academy-commerce",
+            engine: "mathlab-enterprise-v8.1-smart-c2c",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
