@@ -2125,6 +2125,7 @@
 
     if (o.status === "paid" && o.issued_code_plain) {
       stopSmartPayTimers();
+      if ($("ckMsg")) $("ckMsg").innerHTML = "";
       body.innerHTML = `
         <div class="msg ok">پرداخت شما به‌صورت خودکار توسط پیامک بانکی تایید شد و دوره فعال گردید!</div>
         <div class="enrollment-code-box">
@@ -2189,6 +2190,7 @@
       if (st.status === "paid") {
         activeSmartOrder.status = "paid";
         activeSmartOrder.issued_code_plain = st.issued_code_plain;
+        if ($("ckMsg")) $("ckMsg").innerHTML = "";
         renderActiveSmartOrderSheet();
         await unlockCodeAutomatically(st.issued_code_plain);
         await refreshUserAccount();
@@ -2929,7 +2931,10 @@
       case "copy-text": return copyText(btn.dataset.copy || "", btn);
       case "activate-and-watch":
         return unlockCodeAutomatically(btn.dataset.code || "").then((ok) => {
-          if (ok) showTab("lessons");
+          if (ok) {
+            closeCheckoutModal();
+            showTab("lessons");
+          }
         });
       case "dismiss-payment-result":
         if ($("paymentResultCard")) $("paymentResultCard").classList.add("hidden");
