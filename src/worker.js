@@ -127,6 +127,14 @@ import {
   saveChatSettings,
   verifyVisitorChatSession,
 } from "./chat.js";
+import {
+  buildDynamicSitemapXml,
+  buildHomepageCrawlLinksHtml,
+  buildHomepageHeadInjection,
+  buildRobotsTxt,
+  renderCourseSsrPage,
+  renderExamSsrPage,
+} from "./seo.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -615,7 +623,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v8.5-livechat-pro",
+          engine: "mathlab-enterprise-v8.6-edge-seo-pro",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -4459,7 +4467,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v8.5-livechat-pro",
+            engine: "mathlab-enterprise-v8.6-edge-seo-pro",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
@@ -4472,7 +4480,69 @@ export default {
         return reply({ detail: "مسیر API مورد نظر پیدا نشد." }, 404);
       }
 
+      // ==================== EDGE SEO: ROBOTS, SITEMAP & SSR PAGES (v8.6) ====================
+      if (pathname === "/robots.txt" && method === "GET") {
+        return new Response(buildRobotsTxt(url.origin), {
+          status: 200,
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=3600",
+            ...API_SECURITY_HEADERS,
+          },
+        });
+      }
+
+      if (pathname === "/sitemap.xml" && method === "GET") {
+        if (!env.DB) return new Response("DB unavailable", { status: 503 });
+        await ensureSchema(env);
+        const xml = await buildDynamicSitemapXml(env.DB, url.origin);
+        return new Response(xml, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/xml; charset=utf-8",
+            "Cache-Control": "public, max-age=600, s-maxage=1800",
+            ...API_SECURITY_HEADERS,
+          },
+        });
+      }
+
+      const ssrCourseMatch = pathname.match(/^\/course\/([^/]+)\/?$/);
+      if (ssrCourseMatch && method === "GET") {
+        if (!env.DB) return new Response("DB unavailable", { status: 503 });
+        await ensureSchema(env);
+        return renderCourseSsrPage(env.DB, env, url.origin, decodeURIComponent(ssrCourseMatch[1]));
+      }
+
+      const ssrExamMatch = pathname.match(/^\/exam\/([^/]+)\/?$/);
+      if (ssrExamMatch && method === "GET") {
+        if (!env.DB) return new Response("DB unavailable", { status: 503 });
+        await ensureSchema(env);
+        return renderExamSsrPage(env.DB, env, url.origin, decodeURIComponent(ssrExamMatch[1]));
+      }
+
       if (env.ASSETS) {
+        // On homepage (`/`), inject dynamic JSON-LD, Open Graph, canonical & crawlable links at the Edge!
+        if ((pathname === "/" || pathname === "/index.html") && method === "GET" && env.DB) {
+          const assetRes = await env.ASSETS.fetch(request);
+          const ct = (assetRes.headers.get("Content-Type") || "").toLowerCase();
+          if (assetRes.ok && ct.includes("text/html")) {
+            await ensureSchema(env);
+            const [headTags, crawlLinks, rawHtml] = await Promise.all([
+              buildHomepageHeadInjection(env.DB, env, url.origin),
+              buildHomepageCrawlLinksHtml(env.DB, url.origin),
+              assetRes.text(),
+            ]);
+            const enhanced = rawHtml
+              .replace("</head>", `  ${headTags}
+</head>`)
+              .replace("</body>", `${crawlLinks}
+</body>`);
+            const h = new Headers(assetRes.headers);
+            h.set("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=600");
+            return new Response(enhanced, { status: 200, headers: h });
+          }
+          return assetRes;
+        }
         return env.ASSETS.fetch(request);
       }
       return new Response("Not Found", { status: 404, headers: API_SECURITY_HEADERS });
