@@ -20,6 +20,7 @@ const enc = new TextEncoder();
 export const SMART_C2C_DEFAULTS = {
   smart_c2c_enabled: false,
   smart_c2c_secret: "",
+  smart_c2c_prev_secret: "",
   smart_c2c_allowed_senders: "",
   smart_c2c_expiry_minutes: 30,
 };
@@ -250,4 +251,63 @@ export async function computeSmsDedupHash(sender, rawBody) {
   const bucket5Min = Math.floor(Date.now() / (5 * 60 * 1000));
   const norm = `${normalizeSender(sender)}::${normalizePersianText(rawBody)}::${bucket5Min}`;
   return sha256Hex(norm);
+}
+
+
+/**
+ * Production Webhook Authentication (Defense-in-Depth):
+ * Supports:
+ *  Mode A (Strongest): `X-Webhook-Timestamp` (±300s replay window) + `X-Webhook-Signature`
+ *          (`sha256=<HMAC-SHA256(secret, timestamp + "." + rawBody)>`) with constant-time compare.
+ *  Mode B (Backward-Compatible Mobile Forwarders): `X-Webhook-Secret` / `Bearer` / `?secret=`
+ *  Supports Dual-Secret Zero-Downtime Rotation (`currentSecret` + `prevSecret`).
+ */
+export async function verifySmartWebhookAuth({
+  rawBody,
+  signatureHeader,
+  timestampHeader,
+  providedSecret,
+  currentSecret,
+  prevSecret,
+}) {
+  const validSecrets = [String(currentSecret || "").trim(), String(prevSecret || "").trim()].filter(
+    (s) => s.length >= 12
+  );
+  if (!validSecrets.length) return { ok: false, mode: "none", error: "کلید امنیتی وبهوک تنظیم نشده است." };
+
+  // Mode A: Full HMAC-SHA256 + ±300s Anti-Replay Timestamp
+  const sigRaw = String(signatureHeader || "").trim().replace(/^sha256=/i, "");
+  if (sigRaw) {
+    const tsSec = Number(timestampHeader || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > 300) {
+      return { ok: false, mode: "hmac", error: "مهر زمانی وبهوک منقضی یا نامعتبر است (Anti-Replay ±300s)." };
+    }
+    const signedPayload = enc.encode(`${tsSec}.${rawBody}`);
+    for (const sec of validSecrets) {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(sec),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      const mac = await crypto.subtle.sign("HMAC", key, signedPayload);
+      const expectedHex = Array.from(new Uint8Array(mac))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      if (await constantTimeSecretMatch(expectedHex, sigRaw.toLowerCase())) {
+        return { ok: true, mode: "hmac_anti_replay" };
+      }
+    }
+    return { ok: false, mode: "hmac", error: "امضای دیجیتال HMAC-SHA256 نامعتبر است." };
+  }
+
+  // Mode B: Shared Secret with Dual-Secret Rotation
+  for (const sec of validSecrets) {
+    if (await constantTimeSecretMatch(sec, providedSecret)) {
+      return { ok: true, mode: "shared_secret" };
+    }
+  }
+  return { ok: false, mode: "shared_secret", error: "کلید امنیتی وبهوک (Secret) نامعتبر است." };
 }
