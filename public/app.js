@@ -11,7 +11,7 @@
   const API = window.location.origin;
   const DRAFT_KEY = "mathlab_active_exam_draft_v4";
   const QUEUE_KEY = "mathlab_pending_submissions_v4";
-  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v81";
+  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v84";
   const THEME_KEY = "mathlab_theme_v71";
   const DEVICE_ID_KEY = "mathlab_device_fingerprint_v5";
 
@@ -27,6 +27,7 @@
   let activeCheckoutCourse = null;
   let selectedGatewayId = "";
   let activeSmartOrder = null;
+  let activeC2cQuote = null;
   let smartPollTimer = null;
   let smartTickTimer = null;
 
@@ -965,7 +966,7 @@
       loadAdminOrders();
       loadAdminStudents();
       loadAdminPaymentSettings();
-      loadAdminSmsLogs();
+      loadAdminBlacklist();
     } catch {
       $("adminLoginCard").classList.remove("hidden");
       $("adminDashboard").classList.add("hidden");
@@ -1847,6 +1848,7 @@
     stopSmartPayTimers();
     activeCheckoutCourse = null;
     activeSmartOrder = null;
+    activeC2cQuote = null;
     const m = $("checkoutModal");
     if (m) m.classList.add("hidden");
   }
@@ -1854,6 +1856,7 @@
   function openCheckoutModal(courseId) {
     stopSmartPayTimers();
     activeSmartOrder = null;
+    activeC2cQuote = null;
     const course = coursesCache.find((c) => c.id === courseId);
     if (!course) return;
     activeCheckoutCourse = course;
@@ -1881,6 +1884,20 @@
 
     renderCheckoutBody();
     $("checkoutModal").classList.remove("hidden");
+    if (currentUser && course.is_paid && course.effective_price_toman > 0 && paymentConfig?.card_to_card?.unique_amount_enabled) {
+      apiFetch("/api/payments/c2c-quote", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ course_id: course.id }),
+      })
+        .then((q) => {
+          if (activeCheckoutCourse && activeCheckoutCourse.id === course.id && !activeSmartOrder) {
+            activeC2cQuote = q;
+            renderCheckoutBody();
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   function renderCheckoutBody() {
@@ -1920,24 +1937,43 @@
 
     const cardInfo = paymentConfig.card_to_card;
     const isCard = selectedGatewayId === "card_to_card";
-    const isSmart = selectedGatewayId === "smart_c2c";
+    const payableToman = Number(activeC2cQuote?.payable_amount_toman || course.effective_price_toman || 0);
+    const payableRial = payableToman * 10;
+    const hasUniqueOffset = Number(activeC2cQuote?.unique_offset_toman || 0) > 0;
 
     body.innerHTML = `
-      <label class="mt-8">انتخاب روش پرداخت:</label>
-      <div class="gw-options">
-        ${gws
-          .map(
-            (g) => `
-          <button type="button" class="gw-option ${selectedGatewayId === g.id ? "selected" : ""}" data-action="pick-gateway" data-gw="${esc(g.id)}">
-            <span class="gw-radio"></span>
-            <span>${esc(g.label)}</span>
-          </button>`
-          )
-          .join("")}
-      </div>
+      ${
+        gws.length > 1
+          ? `<label class="mt-8">انتخاب روش پرداخت:</label>
+             <div class="gw-options">
+               ${gws
+                 .map(
+                   (g) => `
+                 <button type="button" class="gw-option ${selectedGatewayId === g.id ? "selected" : ""}" data-action="pick-gateway" data-gw="${esc(g.id)}">
+                   <span class="gw-radio"></span>
+                   <span>${esc(g.label)}</span>
+                 </button>`
+                 )
+                 .join("")}
+             </div>`
+          : ""
+      }
       ${
         isCard && cardInfo
-          ? `<div class="bank-card-box">
+          ? `${
+               hasUniqueOffset
+                 ? `<div class="smart-pay-amount-box">
+                      <small class="card-sub">مبلغ دقیق اختصاصی این فاکتور (برای تایید سریع‌تر دقیقاً همین مبلغ را واریز کنید):</small>
+                      <div class="smart-pay-amount-main">${toFaDigits(payableToman.toLocaleString("en-US"))} تومان</div>
+                      <div class="smart-pay-amount-rial">معادل دقیق: <strong>${toFaDigits(payableRial.toLocaleString("en-US"))} ریال</strong></div>
+                      <div class="btn-group mt-8" style="justify-content:center;">
+                        <button type="button" class="btn secondary sm" data-action="copy-text" data-copy="${payableToman}">کپی تومان</button>
+                        <button type="button" class="btn secondary sm" data-action="copy-text" data-copy="${payableRial}">کپی ریال</button>
+                      </div>
+                    </div>`
+                 : ""
+             }
+             <div class="bank-card-box">
                <div class="card-row">
                  <strong>${esc(cardInfo.card_bank || "کارت بانکی آکادمی")}</strong>
                  <span>${esc(cardInfo.card_holder || "")}</span>
@@ -1948,14 +1984,11 @@
                  <button type="button" class="btn secondary sm" data-action="copy-text" data-copy="${esc(cardInfo.card_number)}">کپی شماره کارت</button>
                </div>
              </div>
-             <label for="ckReceiptNote">کد پیگیری / ۴ رقم آخر کارت واریزکننده (الزامی):</label>
-             <input id="ckReceiptNote" placeholder="مثلاً: کد پیگیری 849201 — ساعت ۱۴:۲۰" />
-             <label for="ckReceiptFile">تصویر فیش واریزی (اختیاری — حداکثر ۵ مگابایت):</label>
+             <label for="ckReceiptNote">شماره پیگیری بانکی (۶ تا ۲۰ رقم — الزامی):</label>
+             <input id="ckReceiptNote" dir="ltr" placeholder="مثلاً: 748291045" />
+             <label for="ckReceiptFile">تصویر اصلی رسید بانکی (${cardInfo.require_receipt_image ? "الزامی برای تایید خودکار" : "اختیاری"} — حداکثر ۵ مگابایت):</label>
              <input id="ckReceiptFile" type="file" accept="image/*" />
-             <button id="ckSubmitBtn" class="btn full lg" data-action="confirm-paid-checkout">ثبت فیش واریزی و درخواست فعال‌سازی دوره</button>`
-          : isSmart
-          ? `<div class="msg ok">در روش <strong>کارت‌به‌کارت هوشمند</strong>، سیستم یک مبلغ دقیق یکتا (با چند صد تومان تفاوت) مخصوص سفارش شما تولید می‌کند. پس از کارت‌به‌کارت همین مبلغ دقیق از اپلیکیشن بانکی خودتان، پرداخت شما <strong>به‌صورت خودکار و آنی</strong> تایید شده و کد اشتراک صادر می‌شود.</div>
-             <button id="ckSubmitBtn" class="btn full lg" data-action="confirm-paid-checkout">ایجاد فاکتور هوشمند و دریافت شماره کارت و مبلغ دقیق</button>`
+             <button id="ckSubmitBtn" class="btn full lg" data-action="confirm-paid-checkout">${cardInfo.provisional_mode ? "بررسی ضدتقلب و فعال‌سازی فوری دوره" : "ثبت فیش واریزی و ارسال برای تایید مدرس"}</button>`
           : `<button id="ckSubmitBtn" class="btn full lg" data-action="confirm-paid-checkout">انتقال به درگاه پرداخت و دریافت آنی کد اشتراک</button>`
       }`;
   }
@@ -2017,23 +2050,39 @@
         return;
       }
 
-      if (res.mode === "smart_c2c") {
+      if (res.mode === "provisional") {
         msg.innerHTML = "";
-        activeSmartOrder = res;
+        activeSmartOrder = {
+          mode: "provisional",
+          order_code: res.order_code,
+          course_title: res.course_title || activeCheckoutCourse?.title || "",
+          payable_amount_toman: Number(res.amount_toman || 0),
+          provisional_hours: Number(res.provisional_hours || 24),
+          issued_code_plain: res.issued_code_plain || "",
+          status: "provisional",
+        };
         renderActiveSmartOrderSheet();
-        startSmartOrderLivePolling();
-        refreshUserAccount();
+        if (res.issued_code_plain) {
+          await unlockCodeAutomatically(res.issued_code_plain);
+        }
+        await refreshUserAccount();
+        renderCoursesStorefront(coursesCache);
         return;
       }
 
       if (res.mode === "card_to_card") {
-        msg.innerHTML = `<div class="msg ok">${esc(res.message)} (کد سفارش: <code>${esc(res.order_code)}</code>)</div>`;
-        await refreshUserAccount();
-        setTimeout(() => {
-          closeCheckoutModal();
-          showTab("account");
-          showUserSection("orders");
-        }, 1800);
+        msg.innerHTML = "";
+        activeSmartOrder = {
+          mode: "card_to_card",
+          order_code: res.order_code,
+          course_title: res.course_title || activeCheckoutCourse?.title || "",
+          payable_amount_toman: Number(res.amount_toman || activeCheckoutCourse?.effective_price_toman || 0),
+          status: "pending_review",
+          telegram_notified: Boolean(res.telegram_notified),
+        };
+        renderActiveSmartOrderSheet();
+        startSmartOrderLivePolling();
+        refreshUserAccount();
         return;
       }
 
@@ -2127,7 +2176,7 @@
       stopSmartPayTimers();
       if ($("ckMsg")) $("ckMsg").innerHTML = "";
       body.innerHTML = `
-        <div class="msg ok">پرداخت شما به‌صورت خودکار توسط پیامک بانکی تایید شد و دوره فعال گردید!</div>
+        <div class="msg ok">پرداخت شما تایید شد و دوره با موفقیت فعال گردید!</div>
         <div class="enrollment-code-box">
           <div>
             <small class="card-sub">کد اشتراک اختصاصی شما (سفارش ${esc(o.order_code)}):</small><br/>
@@ -2136,6 +2185,51 @@
           <button type="button" class="btn secondary sm" data-action="copy-text" data-copy="${esc(o.issued_code_plain)}">کپی کد</button>
         </div>
         <button class="btn full lg" data-action="activate-and-watch" data-code="${esc(o.issued_code_plain)}">فعال‌سازی روی این دستگاه و ورود مستقیم به کلاس‌ها</button>`;
+      return;
+    }
+
+    if (o.mode === "provisional" && o.issued_code_plain) {
+      stopSmartPayTimers();
+      if ($("ckMsg")) $("ckMsg").innerHTML = "";
+      body.innerHTML = `
+        <div class="msg ok">
+          <strong>دسترسی موقت محافظت‌شده (${toFaDigits(o.provisional_hours || 24)} ساعته) برای شما فعال شد!</strong><br/>
+          بررسی امنیتی اولیه انجام شد و شما همین الان می‌توانید روی ۱ دستگاه وارد کلاس‌ها شوید. پس از تایید نهایی مدرس در تلگرام، اعتبار اشتراک شما خودکار به دوره کامل ارتقا می‌یابد.
+        </div>
+        <div class="enrollment-code-box">
+          <div>
+            <small class="card-sub">کد اشتراک فعال شما (سفارش ${esc(o.order_code)}):</small><br/>
+            <code>${esc(o.issued_code_plain)}</code>
+          </div>
+          <button type="button" class="btn secondary sm" data-action="copy-text" data-copy="${esc(o.issued_code_plain)}">کپی کد</button>
+        </div>
+        <button class="btn full lg" data-action="activate-and-watch" data-code="${esc(o.issued_code_plain)}">ورود مستقیم به کلاس‌های دوره</button>`;
+      return;
+    }
+
+    if (o.status === "rejected" || o.status === "revoked_fraud") {
+      stopSmartPayTimers();
+      body.innerHTML = `
+        <button type="button" class="btn secondary full" data-action="close-checkout">بستن و بازگشت</button>`;
+      return;
+    }
+
+    if (o.mode === "card_to_card" || o.status === "pending_review") {
+      body.innerHTML = `
+        <div class="card-row">
+          <span class="smart-pay-pulse"><span class="smart-pay-dot"></span> در انتظار تایید فوری مدرس...</span>
+          <span class="badge neutral">کد سفارش: <code>${esc(o.order_code)}</code></span>
+        </div>
+        <div class="msg ok mt-12">
+          ${o.telegram_notified
+            ? "مشخصات واریز شما با موفقیت به تلگرام مدرس ارسال شد! به محض لمس دکمه تایید توسط مدرس، همین صفحه خودکار سبز می‌شود و کد اشتراک نمایش داده می‌شود."
+            : "فیش واریزی شما ثبت شد و در انتظار تایید مدرس است؛ به محض تایید، همین صفحه خودکار سبز می‌شود."}
+        </div>
+        <p class="card-sub">اگر نمی‌خواهید منتظر بمانید، می‌توانید این پنجره را ببندید؛ کد اشتراک پس از تایید، همیشه در بخش «پنل کاربری من ← دوره‌های من» در دسترس شما خواهد بود.</p>
+        <div class="btn-group mt-12">
+          <button type="button" class="btn" style="flex:1;" data-action="check-smart-order-now">بررسی فوری وضعیت</button>
+          <button type="button" class="btn secondary sm" data-action="go-my-courses">رفتن به پنل کاربری من</button>
+        </div>`;
       return;
     }
 
@@ -2197,13 +2291,27 @@
         renderCoursesStorefront(coursesCache);
         return;
       }
+      if (st.status === "rejected" || st.status === "revoked_fraud") {
+        stopSmartPayTimers();
+        activeSmartOrder.status = "rejected";
+        if ($("ckMsg")) {
+          $("ckMsg").innerHTML = '<div class="msg err">این فیش واریزی توسط مدرس رد شد؛ لطفاً کد پیگیری یا مبلغ واریزی را بررسی کرده و دوباره تلاش کنید یا با پشتیبانی تلگرام هماهنگ نمایید.</div>';
+        }
+        renderActiveSmartOrderSheet();
+        await refreshUserAccount();
+        return;
+      }
       if (st.status === "expired") {
         stopSmartPayTimers();
         $("ckMsg").innerHTML = '<div class="msg err">مهلت واریز این فاکتور به پایان رسید؛ لطفاً پنجره را ببندید و دوباره فاکتور جدید بگیرید.</div>';
         return;
       }
       if (manual) {
-        $("ckMsg").innerHTML = '<div class="msg warn">هنوز پیامک واریز از بانک نرسیده است؛ سیستم هر ۵ ثانیه خودکار بررسی می‌کند.</div>';
+        const waitTxt =
+          activeSmartOrder.mode === "card_to_card"
+            ? "در حال انتظار برای تایید مدرس از تلگرام؛ سیستم هر ۵ ثانیه خودکار بررسی می‌کند."
+            : "هنوز پیامک واریز از بانک نرسیده است؛ سیستم هر ۵ ثانیه خودکار بررسی می‌کند.";
+        $("ckMsg").innerHTML = `<div class="msg warn">${waitTxt}</div>`;
       }
     } catch {}
   }
@@ -2219,61 +2327,35 @@
       el.textContent = `${m}:${s}`;
       el.classList.toggle("low", left <= 300 && left > 60);
       el.classList.toggle("critical", left <= 60);
-      if (left <= 0) stopSmartPayTimers();
+      if (Number(activeSmartOrder.expires_at_ts || 0) > 0 && left <= 0) stopSmartPayTimers();
     };
     updateCountdown();
     smartTickTimer = setInterval(updateCountdown, 1000);
     smartPollTimer = setInterval(() => pollSmartOrderStatus(false), 5000);
   }
 
-  async function submitSmartFallbackReceipt() {
-    if (!activeSmartOrder) return;
-    const note = ($("smartFallbackNote")?.value || "").trim();
-    if (note.length < 4) return alert("لطفاً کد پیگیری واریز را وارد کنید.");
-    try {
-      const res = await apiFetch(
-        `/api/payments/orders/${encodeURIComponent(activeSmartOrder.order_code)}/manual-receipt`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ receipt_note: note }),
-        }
-      );
-      stopSmartPayTimers();
-      $("ckMsg").innerHTML = `<div class="msg ok">${esc(res.message)}</div>`;
-      await refreshUserAccount();
-    } catch (e) {
-      $("ckMsg").innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
-    }
-  }
-
-  async function loadAdminSmsLogs() {
-    const box = $("adminSmsLogsTable");
+  async function loadAdminBlacklist() {
+    const box = $("adminBlacklistTable");
     if (!box) return;
     try {
-      const data = await apiFetch("/api/admin/sms-logs");
-      const rows = data.logs || [];
+      const data = await apiFetch("/api/admin/blacklist");
+      const rows = data.items || [];
       if (!rows.length) {
-        box.innerHTML = '<p class="card-sub">هنوز هیچ پیامکی از گوشی به وبهوک ارسال نشده است.</p>';
+        box.innerHTML = '<p class="card-sub">لیست سیاه ضدتقلب خالی است (هنوز مورد متخلفی مسدود نشده است).</p>';
         return;
       }
       box.innerHTML = `
-        <h4>آخرین پیامک‌های دریافتی در وبهوک</h4>
         <table>
-          <thead><tr><th>زمان</th><th>فرستنده</th><th>مبلغ استخراج‌شده</th><th>وضعیت / سفارش</th><th>متن پیامک</th></tr></thead>
+          <thead><tr><th>نوع</th><th>مقدار مسدودشده</th><th>علت</th><th>تاریخ</th><th>عملیات</th></tr></thead>
           <tbody>
             ${rows
               .map(
                 (r) => `<tr>
+                  <td><span class="badge bad">${r.entry_type === "phone" ? "موبایل" : "هش IP"}</span></td>
+                  <td><code>${esc(r.entry_value)}</code></td>
+                  <td>${esc(r.reason || "—")}</td>
                   <td>${esc(new Date(r.created_at).toLocaleString("fa-IR"))}</td>
-                  <td><code>${esc(r.sender || "—")}</code></td>
-                  <td class="tnum">${r.extracted_toman ? formatToman(r.extracted_toman) : "—"}</td>
-                  <td>
-                    <span class="badge ${r.result_status === "matched_paid" ? "ok" : r.result_status === "rejected_sender" ? "bad" : "neutral"}">${esc(r.result_status)}</span>
-                    ${r.matched_order_code ? `<div><code>${esc(r.matched_order_code)}</code></div>` : ""}
-                    <div class="card-sub">${esc(r.result_note || "")}</div>
-                  </td>
-                  <td style="max-width:240px;font-size:0.78rem;">${esc(r.raw_preview)}</td>
+                  <td><button class="btn secondary sm" data-action="unban-blacklist" data-id="${esc(r.id)}">رفع مسدودیت</button></td>
                 </tr>`
               )
               .join("")}
@@ -2284,46 +2366,45 @@
     }
   }
 
-  async function simulateAdminSms() {
-    const msg = $("smsSimMsg");
-    msg.innerHTML = "";
+  async function removeBlacklistItem(id) {
+    if (!confirm("این مورد از لیست سیاه خارج و در صورت شماره موبایل، حساب کاربر مجدداً فعال شود؟")) return;
     try {
-      const res = await apiFetch("/api/admin/sms-simulate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sender: $("smsSimSender").value.trim(),
-          text: $("smsSimBody").value,
-          commit_match: $("smsSimCommit").checked,
-        }),
-      });
-      const sim = res.simulation || {};
-      const p = sim.parsed || {};
-      const amountsStr = (p.candidateAmountsToman || []).map((a) => formatToman(a)).join(" یا ") || "—";
-      msg.innerHTML = `<div class="msg ${sim.matched ? "ok" : p.isDeposit ? "warn" : "err"}">
-        <strong>نتیجه تحلیل:</strong> ${esc(sim.note || "")}<br/>
-        <small>تشخیص واریز: ${p.isDeposit ? "بله" : "خیر"} | واحد تشخیص‌داده‌شده: ${esc(p.unit || "—")} | مبلغ استخراج‌شده: ${amountsStr}</small>
-        ${sim.issued_code_plain ? `<br/><strong>کد اشتراک صادرشده:</strong> <code>${esc(sim.issued_code_plain)}</code>` : ""}
-      </div>`;
-      if (sim.status === "matched_paid") {
-        loadAdminOrders();
-        loadAccessCodes();
+      await apiFetch(`/api/admin/blacklist/${encodeURIComponent(id)}`, { method: "DELETE" });
+      loadAdminBlacklist();
+      loadAdminStudents();
+    } catch (e) {
+      alert(e.message);
+    }
+  }
+
+  async function setupAdminTelegramWebhook() {
+    const msg = $("tgApprovalMsg");
+    msg.innerHTML = '<div class="msg ok">در حال ثبت وبهوک امن در تلگرام و ساخت لینک اتصال...</div>';
+    try {
+      const res = await apiFetch("/api/admin/telegram/setup-webhook", { method: "POST" });
+      msg.innerHTML = `<div class="msg ok">وبهوک ربات <strong>@${esc(res.bot_username)}</strong> با موفقیت فعال شد! حالا روی دکمه <strong>«۲. اتصال تلگرام من»</strong> بزنید و در تلگرام <strong>Start</strong> را لمس کنید.</div>`;
+      const linkBtn = $("tgPairLinkBtn");
+      if (linkBtn && res.pair_deep_link) {
+        linkBtn.href = res.pair_deep_link;
+        linkBtn.classList.remove("hidden");
       }
+      loadAdminPaymentSettings();
     } catch (e) {
       msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
     }
   }
 
-  async function rotateSmsSecret() {
-    if (!confirm("کلید امنیتی جدید ساخته شود؟ (باید کلید جدید را در شورتکات گوشی به‌روزرسانی کنید)")) return;
+  async function sendAdminTelegramTestButton() {
+    const msg = $("tgApprovalMsg");
+    msg.innerHTML = '<div class="msg ok">در حال ارسال پیام تست با دکمه شیشه‌ای به تلگرام شما...</div>';
     try {
-      await apiFetch("/api/admin/sms-rotate-secret", { method: "POST" });
-      await loadAdminPaymentSettings();
-      $("paySettingsMsg").innerHTML = '<div class="msg ok">کلید امنیتی جدید ساخته شد و ذخیره گردید.</div>';
+      const res = await apiFetch("/api/admin/telegram/test-button", { method: "POST" });
+      msg.innerHTML = `<div class="msg ok">پیام تست به چت <code>${esc(res.chat_id)}</code> ارسال شد! تلگرام را باز کنید و روی دکمه شیشه‌ای ضربه بزنید.</div>`;
     } catch (e) {
-      alert(e.message);
+      msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
     }
   }
+
 
   // ==================== FULL STUDENT ACCOUNT PORTAL ====================
   function switchAuthMode(mode) {
@@ -2446,6 +2527,8 @@
     const statusMap = {
       paid: { txt: "پرداخت موفق", cls: "ok" },
       pending_sms: { txt: "در انتظار واریز هوشمند", cls: "warn" },
+      provisional: { txt: "فعال موقت (در انتظار تایید نهایی)", cls: "ok" },
+      revoked_fraud: { txt: "ابطال امنیتی", cls: "bad" },
       pending_review: { txt: "در انتظار تایید فیش", cls: "warn" },
       pending: { txt: "ناتمام / در انتظار درگاه", cls: "neutral" },
       failed: { txt: "ناموفق", cls: "bad" },
@@ -2722,17 +2805,21 @@
                     ${o.receipt_url ? `<div><a href="${esc(safeHref(o.receipt_url))}" target="_blank" rel="noopener noreferrer">مشاهده تصویر فیش</a></div>` : ""}
                   </td>
                   <td>
-                    <span class="badge ${o.status === "paid" ? "ok" : o.status === "pending_review" ? "warn" : "bad"}">${esc(o.status)}</span>
+                    <span class="badge ${o.status === "paid" ? "ok" : o.status === "provisional" || o.status === "pending_review" ? "warn" : "bad"}">${esc(o.status)}</span>
+                    ${Number(o.risk_score || 0) > 0 ? `<div class="card-sub">ریسک: <strong>${toFaDigits(Number(o.risk_score))}/۱۰۰</strong></div>` : ""}
                     ${o.issued_code_plain ? `<div><code>${esc(o.issued_code_plain)}</code></div>` : ""}
                   </td>
                   <td>
                     ${
-                      o.status !== "paid"
+                      o.status !== "paid" && o.status !== "revoked_fraud"
                         ? `<div class="btn-group">
-                             <button class="btn sm" data-action="approve-order" data-id="${esc(o.id)}">تایید و صدور کد</button>
-                             <button class="btn danger sm" data-action="reject-order" data-id="${esc(o.id)}">رد</button>
+                             <button class="btn sm" data-action="approve-order" data-id="${esc(o.id)}">${o.status === "provisional" ? "تایید نهایی" : "تایید و صدور کد"}</button>
+                             <button class="btn secondary sm" data-action="reject-order" data-id="${esc(o.id)}">رد</button>
+                             <button class="btn danger sm" data-action="ban-order" data-id="${esc(o.id)}">ابطال+بن</button>
                            </div>`
-                        : `<small class="st-ok">تکمیل شده</small>`
+                        : o.status === "paid"
+                        ? `<small class="st-ok">تکمیل شده</small>`
+                        : `<small class="st-bad">ابطال امنیتی</small>`
                     }
                   </td>
                 </tr>`
@@ -2748,6 +2835,7 @@
   async function handleOrderAction(id, action) {
     if (action === "approve" && !confirm("پرداخت تایید شود و کد اشتراک خودکار برای دانش‌آموز صادر گردد؟")) return;
     if (action === "reject" && !confirm("این سفارش رد شود؟")) return;
+    if (action === "ban" && !confirm("هشدار: کد اشتراک فوراً باطل، دستگاه‌ها پاک و حساب دانش‌آموز مسدود (Suspended) شود؟")) return;
     try {
       const res = await apiFetch(`/api/admin/orders/${encodeURIComponent(id)}/${action}`, { method: "POST" });
       if (action === "approve") {
@@ -2756,6 +2844,7 @@
       loadAdminOrders();
       loadAdminCourses();
       loadAccessCodes();
+      if (action === "ban") loadAdminBlacklist();
     } catch (e) {
       alert(e.message);
     }
@@ -2796,20 +2885,37 @@
       $("psZbEnabled").checked = Boolean(s.zibal_enabled);
       $("psZbSandbox").checked = Boolean(s.zibal_sandbox);
       $("psPpEnabled").checked = Boolean(s.payping_enabled);
-      $("psSmartC2cEnabled").checked = Boolean(s.smart_c2c_enabled);
       $("psCardEnabled").checked = Boolean(s.card_to_card_enabled);
       $("psCardNumber").value = s.card_number || "";
       $("psCardHolder").value = s.card_holder || "";
       $("psCardBank").value = s.card_bank || "";
       $("psCardInst").value = s.card_instructions || "";
-      $("psSmartExpiry").value = Number(s.smart_c2c_expiry_minutes || 30);
-      $("psSmartSenders").value = s.smart_c2c_allowed_senders || "";
-      const whUrl = sec.sms_webhook_url || `${window.location.origin}/api/payments/sms-webhook`;
-      const whSec = sec.sms_webhook_secret_active || "";
-      $("psWebhookUrlDisplay").value = whUrl;
-      $("psWebhookSecretDisplay").value = whSec;
-      $("psWebhookFullDisplay").value =
-        whSec && !whSec.startsWith("(") ? `${whUrl}?secret=${encodeURIComponent(whSec)}` : whUrl;
+      if ($("psTgApprovalEnabled")) $("psTgApprovalEnabled").checked = s.tg_approval_enabled !== false;
+      if ($("psTgStrictIp")) $("psTgStrictIp").checked = Boolean(s.tg_strict_ip_filter);
+      if ($("psTgAdminChatId")) $("psTgAdminChatId").value = s.tg_admin_chat_id || "";
+      const linkBtn = $("tgPairLinkBtn");
+      if (linkBtn) {
+        if (sec.tg_pair_deep_link) {
+          linkBtn.href = sec.tg_pair_deep_link;
+          linkBtn.classList.remove("hidden");
+        } else {
+          linkBtn.classList.add("hidden");
+        }
+      }
+      const tgBadges = $("tgApprovalBadges");
+      if (tgBadges) {
+        const ids = sec.tg_admin_chat_ids || [];
+        tgBadges.innerHTML = `
+          <span class="badge ${sec.tg_bot_configured ? "ok" : "bad"}">ربات تلگرام: ${sec.tg_bot_configured ? (sec.tg_bot_username ? "@" + esc(sec.tg_bot_username) : "متصل") : "تنظیم نشده"}</span>
+          <span class="badge ${sec.tg_webhook_ready ? "ok" : "warn"}">وبهوک ربات: ${sec.tg_webhook_ready ? "ثبت‌شده (256-bit)" : "نیازمند کلیک روی دکمه ۱"}</span>
+          <span class="badge ${ids.length ? "ok" : "warn"}">تلگرام مدرس: ${ids.length ? "متصل (" + esc(ids[0]) + ")" : "هنوز Start نخورده"}</span>`;
+      }
+      if ($("psAfMode")) $("psAfMode").value = s.af_c2c_mode === "strict" ? "strict" : "provisional";
+      if ($("psAfProvHours")) $("psAfProvHours").value = Number(s.af_provisional_hours || 24);
+      if ($("psAfMaxToman")) $("psAfMaxToman").value = Number(s.af_provisional_max_toman ?? 1500000);
+      if ($("psAfMaxRisk")) $("psAfMaxRisk").value = Number(s.af_max_risk_score ?? 25);
+      if ($("psAfRequireImg")) $("psAfRequireImg").checked = s.af_require_receipt_image !== false;
+      if ($("psAfUniqueAmt")) $("psAfUniqueAmt").checked = s.af_unique_amount_enabled !== false;
 
       $("paySettingsStatus").innerHTML = `
         <div class="btn-group">
@@ -2834,9 +2940,15 @@
           zibal_enabled: $("psZbEnabled").checked,
           zibal_sandbox: $("psZbSandbox").checked,
           payping_enabled: $("psPpEnabled").checked,
-          smart_c2c_enabled: $("psSmartC2cEnabled").checked,
-          smart_c2c_expiry_minutes: Number($("psSmartExpiry").value || 30),
-          smart_c2c_allowed_senders: $("psSmartSenders").value.trim(),
+          tg_approval_enabled: $("psTgApprovalEnabled") ? $("psTgApprovalEnabled").checked : true,
+          tg_strict_ip_filter: $("psTgStrictIp") ? $("psTgStrictIp").checked : false,
+          tg_admin_chat_id: $("psTgAdminChatId") ? $("psTgAdminChatId").value.trim() : "",
+          af_c2c_mode: $("psAfMode") ? $("psAfMode").value : "provisional",
+          af_provisional_hours: $("psAfProvHours") ? Number($("psAfProvHours").value || 24) : 24,
+          af_provisional_max_toman: $("psAfMaxToman") ? Number($("psAfMaxToman").value || 0) : 1500000,
+          af_max_risk_score: $("psAfMaxRisk") ? Number($("psAfMaxRisk").value || 25) : 25,
+          af_require_receipt_image: $("psAfRequireImg") ? $("psAfRequireImg").checked : true,
+          af_unique_amount_enabled: $("psAfUniqueAmt") ? $("psAfUniqueAmt").checked : true,
           card_to_card_enabled: $("psCardEnabled").checked,
           card_number: $("psCardNumber").value.trim(),
           card_holder: $("psCardHolder").value.trim(),
@@ -2923,6 +3035,7 @@
       case "confirm-free-enroll": return confirmFreeEnroll();
       case "confirm-paid-checkout": return confirmPaidCheckout();
       case "go-my-courses":
+        closeCheckoutModal();
         showTab("account");
         return showUserSection("courses");
       case "switch-auth-mode": return switchAuthMode(btn.dataset.mode || "login");
@@ -2947,16 +3060,14 @@
       case "refresh-admin-orders": return loadAdminOrders();
       case "approve-order": return handleOrderAction(btn.dataset.id, "approve");
       case "reject-order": return handleOrderAction(btn.dataset.id, "reject");
+      case "ban-order": return handleOrderAction(btn.dataset.id, "ban");
       case "refresh-admin-students": return loadAdminStudents();
       case "save-payment-settings": return saveAdminPaymentSettings();
-      case "rotate-sms-secret": return rotateSmsSecret();
-      case "refresh-sms-logs": return loadAdminSmsLogs();
-      case "simulate-sms": return simulateAdminSms();
       case "check-smart-order-now": return pollSmartOrderStatus(true);
-      case "toggle-smart-fallback":
-        if ($("smartFallbackBox")) $("smartFallbackBox").classList.toggle("hidden");
-        return;
-      case "submit-smart-fallback": return submitSmartFallbackReceipt();
+      case "setup-tg-webhook": return setupAdminTelegramWebhook();
+      case "test-tg-button": return sendAdminTelegramTestButton();
+      case "refresh-blacklist": return loadAdminBlacklist();
+      case "unban-blacklist": return removeBlacklistItem(btn.dataset.id);
       case "copy-input": {
         const target = $(btn.dataset.target || "");
         if (target) copyText(target.value, btn);

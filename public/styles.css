@@ -1642,3 +1642,20 @@ tr:hover td { background: var(--surface-2); }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.8rem;
 }
+
+
+/* v8.2 Telegram 1-Click Approval Setup Box */
+.tg-approval-box {
+  background: var(--primary-soft);
+  border: 1.5px solid var(--primary-border);
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin-top: 14px;
+}
+.tg-step-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}

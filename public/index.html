@@ -611,8 +611,7 @@
                     <label class="check-row"><input id="psZbEnabled" type="checkbox" /> فعال‌سازی درگاه زیبال (v1)</label>
                     <label class="check-row"><input id="psZbSandbox" type="checkbox" /> حالت آزمایشی زیبال (مرچنت تستی zibal)</label>
                     <label class="check-row"><input id="psPpEnabled" type="checkbox" /> فعال‌سازی درگاه پی‌پینگ (v3)</label>
-                    <label class="check-row"><input id="psSmartC2cEnabled" type="checkbox" /> <strong>فعال‌سازی کارت‌به‌کارت هوشمند (مبلغ یکتا + تایید خودکار پیامک بانکی)</strong></label>
-                    <label class="check-row"><input id="psCardEnabled" type="checkbox" /> فعال‌سازی کارت‌به‌کارت دستی (ارسال فیش و تایید مدرس)</label>
+                    <label class="check-row"><input id="psCardEnabled" type="checkbox" /> <strong>فعال‌سازی کارت‌به‌کارت امن با تایید خودکار تلگرامی (بدون نیاز به اینماد و اپ اضافی)</strong></label>
                   </div>
                   <div>
                     <label for="psCardNumber">شماره کارت ۱۶ رقمی (برای کارت‌به‌کارت)</label>
@@ -625,37 +624,64 @@
                 </div>
                 <label for="psCardInst">توضیحات راهنمای کارت‌به‌کارت برای دانش‌آموز</label>
                 <textarea id="psCardInst" rows="2"></textarea>
+                <div class="tg-approval-box">
+                  <div class="card-row">
+                    <div>
+                      <strong>مرکز فرماندهی امن تلگرام (بدون بله، بدون پیامک، بدون اپ اضافی — v8.4)</strong>
+                      <div class="card-sub">وبهوک با توکن مخفی ۲۵۶ بیتی (<code>X-Telegram-Bot-Api-Secret-Token</code>) و ضدبازپخش <code>update_id</code> محافظت می‌شود. سفارش‌های کم‌ریسک به‌طور خودکار دسترسی موقت می‌گیرند و گزارش کامل با دکمه‌های تایید نهایی / ابطال اضطراری (Kill-Switch) به تلگرام شما می‌آید.</div>
+                    </div>
+                  </div>
+                  <div id="tgApprovalBadges" class="btn-group mt-12"></div>
+                  <div id="tgApprovalMsg" class="mt-12"></div>
+                  <div class="grid-2 mt-12">
+                    <div>
+                      <label class="check-row"><input id="psTgApprovalEnabled" type="checkbox" checked /> ارسال خودکار سفارش‌ها و هشدارهای امنیتی به تلگرام من</label>
+                      <label class="check-row"><input id="psTgStrictIp" type="checkbox" /> فیلتر سخت‌گیرانه IP رسمی سرورهای تلگرام (<code>149.154.160.0/20</code> و <code>91.108.4.0/22</code>)</label>
+                    </div>
+                    <div>
+                      <label for="psTgAdminChatId">شناسه چت تلگرام مدرس (خودکار با دکمه اتصال پر می‌شود)</label>
+                      <input id="psTgAdminChatId" dir="ltr" placeholder="با زدن دکمه اتصال خودکار پر می‌شود" />
+                    </div>
+                  </div>
+                  <div class="tg-step-row">
+                    <button type="button" class="btn" data-action="setup-tg-webhook">۱. فعال‌سازی وبهوک امن تلگرام</button>
+                    <a id="tgPairLinkBtn" class="btn ghost hidden" href="#" target="_blank" rel="noopener noreferrer">۲. اتصال تلگرام من (کلیک و زدن Start در ربات)</a>
+                    <button type="button" class="btn secondary" data-action="test-tg-button">۳. ارسال پیام تست با دکمه شیشه‌ای</button>
+                  </div>
+                </div>
+
                 <div class="webhook-box">
                   <div class="card-row">
-                    <strong>تنظیمات اتصال پیامک بانکی (کارت‌به‌کارت هوشمند)</strong>
-                    <button type="button" class="btn secondary sm" data-action="rotate-sms-secret">تولید کلید امنیتی جدید</button>
+                    <div>
+                      <strong>سیاست تایید خودکار و لایه‌های ضدتقلب (Zero-Trust Anti-Fraud — v8.4)</strong>
+                      <div class="card-sub">اثرانگشت SHA-256 تصویر فیش، مسدودی کد پیگیری تکراری، مبلغ یکتا (ضد فیش رند/تکراری)، اسکن باینری EXIF/XMP و PNG <code>tEXt/iTXt</code> برای تشخیص فتوشاپ/کانوا/ربات رسیدساز، لیست سیاه موبایل/IP و انقضای خودکار دسترسی موقت.</div>
+                    </div>
                   </div>
                   <div class="grid-2 mt-12">
                     <div>
-                      <label for="psSmartExpiry">مهلت واریز هر فاکتور (دقیقه)</label>
-                      <input id="psSmartExpiry" type="number" value="30" min="10" max="120" />
+                      <label for="psAfMode">سیاست فعال‌سازی خودکار</label>
+                      <select id="psAfMode">
+                        <option value="provisional">تایید خودکار هوشمند (دسترسی موقت ۱دستگاهه برای کم‌ریسک + قرنطینه مشکوک + Kill-Switch تلگرام)</option>
+                        <option value="strict">سخت‌گیرانه (بدون تایید تلگرام یا فوروارد متن بانک دسترسی نده)</option>
+                      </select>
                     </div>
                     <div>
-                      <label for="psSmartSenders">شماره فرستنده مجاز بانک (اختیاری — جداشده با ویرگول برای ضدجعل)</label>
-                      <input id="psSmartSenders" dir="ltr" placeholder="مثلاً: 700717,20004000,200033,200060,20000" />
+                      <label for="psAfProvHours">مهلت انقضای خودکار دسترسی موقت تا تایید نهایی شما (ساعت)</label>
+                      <input id="psAfProvHours" type="number" value="24" min="1" max="72" />
+                    </div>
+                    <div>
+                      <label for="psAfMaxToman">سقف مبلغ مجاز برای تایید خودکار موقت (تومان — بالاتر قرنطینه می‌شود)</label>
+                      <input id="psAfMaxToman" type="number" value="1500000" min="0" />
+                    </div>
+                    <div>
+                      <label for="psAfMaxRisk">حداکثر امتیاز ریسک مجاز برای تایید خودکار (۰ تا ۶۰)</label>
+                      <input id="psAfMaxRisk" type="number" value="25" min="0" max="60" />
                     </div>
                   </div>
-                  <label>آدرس وبهوک پیامک (برای قرار دادن در iOS Shortcuts یا اپ Forward SMS اندروید):</label>
-                  <div class="webhook-line">
-                    <input id="psWebhookUrlDisplay" readonly />
-                    <button type="button" class="btn secondary sm" data-action="copy-input" data-target="psWebhookUrlDisplay">کپی آدرس</button>
-                  </div>
-                  <label class="mt-12">کلید امنیتی وبهوک (هدر <code>X-Webhook-Secret</code> یا پارامتر <code>?secret=...</code>):</label>
-                  <div class="webhook-line">
-                    <input id="psWebhookSecretDisplay" readonly />
-                    <button type="button" class="btn secondary sm" data-action="copy-input" data-target="psWebhookSecretDisplay">کپی کلید</button>
-                  </div>
-                  <label class="mt-12">لینک آماده کامل (شامل کلید — مناسب اپ‌های ساده اندروید و iOS):</label>
-                  <div class="webhook-line">
-                    <input id="psWebhookFullDisplay" readonly />
-                    <button type="button" class="btn secondary sm" data-action="copy-input" data-target="psWebhookFullDisplay">کپی لینک کامل</button>
-                  </div>
+                  <label class="check-row mt-8"><input id="psAfRequireImg" type="checkbox" checked /> الزامی بودن آپلود تصویر فیش (برای محاسبه SHA-256 و فارنزیک باینری ضدجعل)</label>
+                  <label class="check-row"><input id="psAfUniqueAmt" type="checkbox" checked /> تخصیص مبلغ دقیق یکتا (+۱۰۱ تا +۹۹۹ تومان) برای تطبیق خودکار با فوروارد متن بانک در تلگرام</label>
                 </div>
+
                 <div class="mt-12">
                   <button class="btn" data-action="save-payment-settings">ذخیره تنظیمات درگاه‌ها</button>
                 </div>
@@ -663,24 +689,11 @@
 
               <div class="card">
                 <div class="card-row">
-                  <h3 class="card-title">شبیه‌ساز تست پیامک بانکی و گزارش وبهوک (کارت‌به‌کارت هوشمند)</h3>
-                  <button class="btn secondary sm" data-action="refresh-sms-logs">بروزرسانی لاگ پیامک</button>
+                  <h3 class="card-title">لیست سیاه ضدتقلب (شماره موبایل‌ها و IPهای مسدودشده با Kill-Switch)</h3>
+                  <button class="btn secondary sm" data-action="refresh-blacklist">بروزرسانی لیست سیاه</button>
                 </div>
-                <p class="card-sub">متن یک پیامک واریز بانک خودتان را اینجا بگذارید تا مطمئن شوید موتور تحلیلگر سایت مبلغ واریزی را دقیق تشخیص می‌دهد و مانده حساب را نادیده می‌گیرد.</p>
-                <div id="smsSimMsg" class="mt-12"></div>
-                <div class="grid-2 mt-12">
-                  <div>
-                    <label for="smsSimSender">شماره فرستنده بانک (تست)</label>
-                    <input id="smsSimSender" dir="ltr" value="700717" placeholder="مثلاً 700717 یا 200033" />
-                  </div>
-                  <div style="display:flex;align-items:flex-end;padding-bottom:12px;">
-                    <label class="check-row mb-0"><input id="smsSimCommit" type="checkbox" /> در صورت تطابق مبلغ، سفارش واقعی را همین الان تایید و کد صادر کن</label>
-                  </div>
-                </div>
-                <label for="smsSimBody">متن پیامک واریز بانک</label>
-                <textarea id="smsSimBody" rows="3" placeholder="مثلاً: بانک ملی ایران&#10;انتقال وجه: +20,003,470 ریال&#10;مانده: 54,120,000 ریال"></textarea>
-                <button class="btn secondary" data-action="simulate-sms">اجرای تست تحلیلگر پیامک</button>
-                <div id="adminSmsLogsTable" class="table-wrap mt-16"></div>
+                <p class="card-sub">هر کاربری که با دکمه «🚨 فیش جعلی» در تلگرام یا پنل مسدود شود، موبایل و هش IP او اینجا ثبت شده و دیگر امکان ثبت‌نام یا خرید مجدد ندارد (برای رفع مسدودیت می‌توانید از همینجا یا با دستور <code>/unban</code> در تلگرام اقدام کنید).</p>
+                <div id="adminBlacklistTable" class="table-wrap mt-12"></div>
               </div>
 
               <div class="card">
