@@ -1,37 +1,84 @@
-const CACHE_NAME = 'mathlab-ent-v8.6-edge-seo';
-const CORE = ['/', '/styles.css', '/app.js', '/chat.js', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE_NAME = 'mathlab-speed-v2';
+const PRECACHE_URLS = [
+  '/',
+  '/styles.css',
+  '/app.js',
+  '/manifest.json',
+  '/icon-192.png'
+];
+const BYPASS_PREFIXES = ['/api/', '/admin', '/webhook', '/health', '/sw.js'];
 
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(CORE)));
+self.addEventListener('install', (event) => {
   self.skipWaiting();
-});
-
-self.addEventListener('activate', (e) => {
-  e.waitUntil(
-    caches.keys().then((ks) =>
-      Promise.all(ks.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+  event.waitUntil(
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .catch(() => {})
   );
-  self.clients.claim();
 });
 
-// Stale-While-Revalidate for all same-origin static assets -> 0ms instant paint!
-self.addEventListener('fetch', (e) => {
-  if (e.request.method !== 'GET') return;
-  const url = new URL(e.request.url);
-  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(
+        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+      ))
+      .then(() => self.clients.claim())
+  );
+});
 
-  e.respondWith(
-    caches.open(CACHE_NAME).then((cache) =>
-      cache.match(e.request).then((cached) => {
-        const netPromise = fetch(e.request)
-          .then((res) => {
-            if (res && res.ok) cache.put(e.request, res.clone());
-            return res;
-          })
-          .catch(() => cached);
-        return cached || netPromise;
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
+
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) return;
+
+  const isAsset = /\.(?:css|js|woff2?|ttf|png|jpe?g|webp|svg|ico|json)$/i.test(url.pathname);
+
+  // فایل‌های ثابت: نمایش فوری از کش کروم + آپدیت بی‌صدا در پس‌زمینه
+  if (isAsset) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(req);
+        const networkPromise = fetch(req).then((res) => {
+          if (res && res.status === 200 && res.type === 'basic') {
+            cache.put(req, res.clone());
+          }
+          return res;
+        }).catch(() => cached);
+
+        if (cached) {
+          event.waitUntil(networkPromise);
+          return cached;
+        }
+        return networkPromise;
       })
-    )
-  );
+    );
+    return;
+  }
+
+  // صفحه اصلی و صفحات HTML: حداکثر ۱.۵ ثانیه صبر برای شبکه، در غیر این صورت لود فوری از کش
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(req);
+        const networkPromise = fetch(req).then((res) => {
+          if (res && res.status === 200 && !res.headers.has('Set-Cookie')) {
+            cache.put(req, res.clone());
+          }
+          return res;
+        });
+
+        if (cached) {
+          event.waitUntil(networkPromise.catch(() => {}));
+          const timeoutFallback = new Promise((resolve) => setTimeout(() => resolve(cached), 1500));
+          return Promise.race([networkPromise.catch(() => cached), timeoutFallback]);
+        }
+        return networkPromise;
+      })
+    );
+  }
 });
