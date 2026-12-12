@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mathlab-ent-v5.1-instant';
+const CACHE_NAME = 'mathlab-ent-v7-tgvault';
 const CORE = ['/', '/styles.css', '/app.js', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

@@ -24,6 +24,7 @@ import {
 } from "./auth.js";
 import {
   abortMultipartUpload,
+  allocateFloatingSegments,
   buildObjectKey,
   buildPublicOrSignedUrl,
   completeMultipartUpload,
@@ -32,6 +33,7 @@ import {
   presignMultipartPartUrl,
   presignS3Url,
   presignS3UrlBatch,
+  purgeShardPrefixObjects,
   putObjectToS3,
   selectBestNode,
 } from "./s3.js";
@@ -65,6 +67,13 @@ import {
   verifyPlaybackToken,
   verifyStudentSession,
 } from "./vault.js";
+import {
+  deleteTelegramMessages,
+  getTelegramConfig,
+  streamFileFromTelegram,
+  TG_MAX_CHUNK_BYTES,
+  uploadBlobToTelegram,
+} from "./telegram.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -398,7 +407,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v5.1-instant",
+          engine: "mathlab-enterprise-v7-telegram-vault",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -1155,9 +1164,26 @@ export default {
           };
         });
 
+        const tgCfg = getTelegramConfig(env);
+        if (tgCfg.enabled) {
+          const tgUsage = usageMap["telegram-private-channel"] || { usedBytes: 0, fileCount: 0 };
+          nodeList.unshift({
+            name: "telegram_vault",
+            provider: `Telegram Encrypted Vault (${tgCfg.tokens.length} Bot • Unlimited Free)`,
+            bucket: "telegram-private-channel",
+            quota_gb: Number(env.MONTHLY_UPLOAD_QUOTA_GB || 100),
+            file_count: tgUsage.fileCount,
+            used_mb: Math.round((tgUsage.usedBytes / (1024 * 1024)) * 100) / 100,
+            free_gb: Number(env.MONTHLY_UPLOAD_QUOTA_GB || 100),
+            usage_percent: 0,
+          });
+          totalQuotaGb += Number(env.MONTHLY_UPLOAD_QUOTA_GB || 100);
+          totalUsedBytes += tgUsage.usedBytes;
+        }
+
         return withBookmark(
           reply({
-            active_s3_nodes: nodes.length,
+            active_s3_nodes: nodes.length + (tgCfg.enabled ? 1 : 0),
             total_pool_quota_gb: Math.round(totalQuotaGb * 100) / 100,
             total_used_mb: Math.round((totalUsedBytes / (1024 * 1024)) * 100) / 100,
             max_multipart_file_gb: 5,
@@ -1368,9 +1394,10 @@ export default {
         const owner = await verifyOwnerRequest(request, env, db);
         if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
         const nodes = getStorageNodes(env);
-        if (!nodes.length) {
+        const tgCfg = getTelegramConfig(env);
+        if (!nodes.length && !tgCfg.enabled) {
           return reply(
-            { detail: "ابتدا کلیدهای Backblaze B2 (۱۰ گیگ رایگان)، ابرآروان (۵ گیگ) یا R2 را در Cloudflare Secrets وارد کنید." },
+            { detail: "هیچ فضای ذخیره‌سازی متصل نیست. ساده‌ترین روش بدون ثبت‌نام جدید: TG_BOT_TOKEN و TG_CHANNEL_ID را در Cloudflare Secrets وارد کنید." },
             400
           );
         }
@@ -1382,6 +1409,47 @@ export default {
         if (!file || typeof file === "string") return reply({ detail: "فایلی ارسال نشده است." }, 400);
 
         const bytes = new Uint8Array(await file.arrayBuffer());
+
+        // Zero-Signup Telegram direct storage for PDF handouts & exam images (<= 18 MB)
+        if ((!nodes.length || preferred === "telegram_vault") && tgCfg.enabled) {
+          if (bytes.byteLength > TG_MAX_CHUNK_BYTES) {
+            return reply(
+              { detail: "برای فایل‌های بالای ۱۸ مگابایت (مثل ویدیوهای ۳۰۰ مگابایتی) از اسکریپت قفل‌گذاری قطعه‌ای tools/lock-and-upload.bat استفاده کنید." },
+              413
+            );
+          }
+          const mediaId = crypto.randomUUID();
+          const tgRes = await uploadBlobToTelegram(env, bytes, file.name || "file.bin", `MATHLAB ${folder}: ${file.name}`);
+          const fileUrl = `${url.origin}/api/tg-file/${encodeURIComponent(mediaId)}`;
+          const uploaded = {
+            node: "telegram_vault",
+            provider: "Telegram Encrypted Vault",
+            bucket: "telegram-private-channel",
+            object_key: `${tgRes.file_id}|${tgRes.token_index}|${tgRes.message_id}`,
+            size_bytes: tgRes.size_bytes,
+            content_type: file.type || "application/octet-stream",
+            url: fileUrl,
+          };
+          await addMonthlyUploadUsage(db, uploaded.size_bytes, folder === "videos" ? 1 : 0);
+          await db
+            .prepare(
+              `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              mediaId,
+              file.name,
+              folder,
+              uploaded.provider,
+              uploaded.bucket,
+              uploaded.object_key,
+              uploaded.size_bytes,
+              uploaded.content_type,
+              uploaded.url
+            )
+            .run();
+          return withBookmark(reply({ uploaded }));
+        }
         if (bytes.byteLength > 20 * 1024 * 1024) {
           return reply({ detail: "فایل‌های بالای ۲۰ مگابایت باید از موتور آپلود قطعه‌ای (Multipart) ارسال شوند." }, 413);
         }
@@ -1703,6 +1771,19 @@ export default {
             public_fast_mode: Boolean(n.publicBaseUrl),
           };
         });
+        const tgCfg = getTelegramConfig(env);
+        if (tgCfg.enabled) {
+          const tgUsage = usageMap["telegram-private-channel"] || { usedBytes: 0 };
+          shards.unshift({
+            name: "telegram_vault",
+            provider: `Telegram Vault (${tgCfg.tokens.length} Bot • Zero Signup • Unlimited)`,
+            bucket: "telegram-private-channel",
+            quota_gb: Number(env.MONTHLY_UPLOAD_QUOTA_GB || 100),
+            used_gb: Math.round((tgUsage.usedBytes / 1024 ** 3) * 1000) / 1000,
+            free_gb: monthly.remaining_gb,
+            public_fast_mode: false,
+          });
+        }
         return withBookmark(reply({ monthly, shards }));
       }
 
@@ -1789,16 +1870,32 @@ export default {
         }
 
         const usageMap = await getBucketUsageMap();
-        const node = selectBestNode(nodes, usageMap, totalSizeBytes, String(body.preferred_node || ""));
+        const rawSegments = segments.map((s, idx) => ({
+          name: String(s.name || `seg_${String(idx).padStart(4, "0")}.ts`).replace(/[^a-zA-Z0-9._-]/g, "_"),
+          duration: Number(s.duration || targetDuration),
+          size_bytes: Math.max(0, Math.floor(Number(s.size_bytes || 0))),
+        }));
+
+        const alloc = allocateFloatingSegments(
+          nodes,
+          usageMap,
+          rawSegments,
+          totalSizeBytes,
+          String(body.preferred_node || "")
+        );
         const videoId = crypto.randomUUID();
         const monthKey = getCurrentMonthKey();
         const objectPrefix = `vault/${monthKey}/${videoId}`;
         const encryptedKey = await encryptVideoKeyForStorage(env, aesKeyHex);
 
-        const cleanSegments = segments.map((s, idx) => ({
-          name: String(s.name || `seg_${String(idx).padStart(4, "0")}.ts`).replace(/[^a-zA-Z0-9._-]/g, "_"),
-          duration: Number(s.duration || targetDuration),
-        }));
+        const isStriped = alloc.mode === "floating_striped";
+        const storageNodeLabel = isStriped ? "floating_mesh" : alloc.primaryNode.name;
+        const providerLabel = isStriped
+          ? `Floating Mesh (${Object.keys(alloc.shardBytes).length} Shards)`
+          : alloc.primaryNode.provider;
+        const bucketLabel = isStriped
+          ? Object.keys(alloc.shardBytes).join(",")
+          : alloc.primaryNode.bucket;
 
         await db
           .prepare(
@@ -1813,14 +1910,14 @@ export default {
             title,
             topic,
             description,
-            node.name,
-            node.provider,
-            node.bucket,
+            storageNodeLabel,
+            providerLabel,
+            bucketLabel,
             objectPrefix,
             encryptedKey,
             aesIvHex,
             targetDuration,
-            JSON.stringify(cleanSegments),
+            JSON.stringify(alloc.segments),
             totalSizeBytes,
             durationSeconds,
             monthKey,
@@ -1828,25 +1925,43 @@ export default {
           )
           .run();
 
-        // Sign first batch of segment PUT URLs (up to 80 per call for fast CLI/Browser upload)
-        const firstBatch = cleanSegments.slice(0, 80);
-        const putUrls = await presignS3UrlBatch(
-          node,
-          "PUT",
-          firstBatch.map((s) => `${objectPrefix}/${s.name}`),
-          3600
+        // Sign first batch of segment PUT URLs grouped by assigned shard (supports cross-shard floating striping!)
+        const firstBatch = alloc.segments.slice(0, 80);
+        const nodeMap = new Map(nodes.map((n) => [n.name, n]));
+        const byShard = new Map();
+        firstBatch.forEach((seg, idx) => {
+          const target = nodeMap.get(seg.node) || alloc.primaryNode;
+          if (!byShard.has(target.name)) byShard.set(target.name, { node: target, items: [] });
+          byShard.get(target.name).items.push({ idx, name: seg.name });
+        });
+
+        const signedBatch = new Array(firstBatch.length);
+        await Promise.all(
+          Array.from(byShard.values()).map(async ({ node: targetNode, items }) => {
+            const urls = await presignS3UrlBatch(
+              targetNode,
+              "PUT",
+              items.map((it) => `${objectPrefix}/${it.name}`),
+              3600
+            );
+            items.forEach((it, j) => {
+              signedBatch[it.idx] = { name: it.name, node: targetNode.name, upload_url: urls[j] };
+            });
+          })
         );
 
         return withBookmark(
           reply(
             {
               video_id: videoId,
-              storage_node: node.name,
-              provider: node.provider,
-              bucket: node.bucket,
+              allocation_mode: alloc.mode,
+              storage_node: storageNodeLabel,
+              provider: providerLabel,
+              bucket: bucketLabel,
+              shard_bytes: alloc.shardBytes,
               object_prefix: objectPrefix,
-              total_segments: cleanSegments.length,
-              signed_batch: firstBatch.map((s, i) => ({ name: s.name, upload_url: putUrls[i] })),
+              total_segments: alloc.segments.length,
+              signed_batch: signedBatch,
             },
             201
           )
@@ -1864,27 +1979,42 @@ export default {
         if (!videoId || !names.length) return reply({ detail: "پارامترها ناقص است." }, 400);
 
         const row = await db
-          .prepare("SELECT storage_node, object_prefix FROM video_vault WHERE id = ?")
+          .prepare("SELECT storage_node, object_prefix, segments_json FROM video_vault WHERE id = ?")
           .bind(videoId)
           .first();
         if (!row) return reply({ detail: "ویدیو پیدا نشد." }, 404);
 
-        const node = getStorageNodes(env).find((n) => n.name === row.storage_node);
-        if (!node) return reply({ detail: "نود ذخیره‌سازی این ویدیو یافت نشد." }, 500);
+        const nodes = getStorageNodes(env);
+        const nodeMap = new Map(nodes.map((n) => [n.name, n]));
+        const allSegs = safeJsonParse(row.segments_json, []);
+        const segNodeLookup = new Map(allSegs.map((s) => [s.name, s.node || row.storage_node]));
 
         const cleanNames = names.map((n) => String(n).replace(/[^a-zA-Z0-9._-]/g, "_"));
-        const putUrls = await presignS3UrlBatch(
-          node,
-          "PUT",
-          cleanNames.map((n) => `${row.object_prefix}/${n}`),
-          3600
-        );
+        const byShard = new Map();
+        cleanNames.forEach((name, idx) => {
+          const targetName = segNodeLookup.get(name) || row.storage_node;
+          const targetNode = nodeMap.get(targetName) || nodes[0];
+          if (!targetNode) throw Object.assign(new Error("نود ذخیره‌سازی یافت نشد."), { status: 500 });
+          if (!byShard.has(targetNode.name)) byShard.set(targetNode.name, { node: targetNode, items: [] });
+          byShard.get(targetNode.name).items.push({ idx, name });
+        });
 
-        return withBookmark(
-          reply({
-            signed_batch: cleanNames.map((name, i) => ({ name, upload_url: putUrls[i] })),
+        const signedBatch = new Array(cleanNames.length);
+        await Promise.all(
+          Array.from(byShard.values()).map(async ({ node: targetNode, items }) => {
+            const urls = await presignS3UrlBatch(
+              targetNode,
+              "PUT",
+              items.map((it) => `${row.object_prefix}/${it.name}`),
+              3600
+            );
+            items.forEach((it, j) => {
+              signedBatch[it.idx] = { name: it.name, node: targetNode.name, upload_url: urls[j] };
+            });
           })
         );
+
+        return withBookmark(reply({ signed_batch: signedBatch }));
       }
 
       // STEP 3 (Owner/CLI): Finalize encrypted HLS upload -> marks ready, updates 100GB monthly ledger & media_files
@@ -1909,23 +2039,39 @@ export default {
 
         await addMonthlyUploadUsage(db, finalBytes, 1, row.upload_month || getCurrentMonthKey());
 
-        // Track in media_files for unified shard usage monitoring
-        await db
-          .prepare(
-            `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url, upload_month)
-             VALUES (?, ?, 'vault', ?, ?, ?, ?, 'application/vnd.apple.mpegurl', ?, ?)`
-          )
-          .bind(
-            crypto.randomUUID(),
-            `${row.title}.m3u8`,
-            row.provider,
-            row.bucket,
-            row.object_prefix,
-            finalBytes,
-            `/api/vault/videos/${videoId}/playlist.m3u8`,
-            row.upload_month || getCurrentMonthKey()
-          )
-          .run();
+        // Track exact per-shard usage in media_files so Floating Mesh knows real free space on every shard!
+        const allNodes = getStorageNodes(env);
+        const nodeByName = new Map(allNodes.map((n) => [n.name, n]));
+        const segs = safeJsonParse(row.segments_json, []);
+        const perShardCounts = new Map();
+        for (const s of segs) {
+          const sn = s.node || row.storage_node;
+          perShardCounts.set(sn, (perShardCounts.get(sn) || 0) + Math.max(1, Number(s.size_bytes || 1)));
+        }
+        const totalWeight = Array.from(perShardCounts.values()).reduce((a, b) => a + b, 0) || 1;
+        const insertStmts = [];
+        for (const [sn, w] of perShardCounts.entries()) {
+          const nObj = nodeByName.get(sn);
+          const shareBytes = Math.round((w / totalWeight) * finalBytes);
+          insertStmts.push(
+            db
+              .prepare(
+                `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url, upload_month)
+                 VALUES (?, ?, 'vault', ?, ?, ?, ?, 'application/vnd.apple.mpegurl', ?, ?)`
+              )
+              .bind(
+                crypto.randomUUID(),
+                `${row.title}.m3u8`,
+                nObj ? nObj.provider : row.provider,
+                nObj ? nObj.bucket : row.bucket,
+                row.object_prefix,
+                shareBytes,
+                `/api/vault/videos/${videoId}/playlist.m3u8`,
+                row.upload_month || getCurrentMonthKey()
+              )
+          );
+        }
+        if (insertStmts.length) await db.batch(insertStmts);
 
         ctx.waitUntil(
           recordAudit(db, {
@@ -1949,9 +2095,71 @@ export default {
         const owner = await verifyOwnerRequest(request, env, db);
         if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
         const vid = decodeURIComponent(vaultDeleteMatch[1]);
-        await db.prepare("DELETE FROM video_vault WHERE id = ?").bind(vid).run();
-        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
-        return withBookmark(reply({ deleted: vid }));
+        const purgeCloud = url.searchParams.get("purge_cloud") !== "false";
+
+        const row = await db.prepare("SELECT * FROM video_vault WHERE id = ?").bind(vid).first();
+        if (!row) return reply({ detail: "ویدیو پیدا نشد." }, 404);
+
+        let purgedSegments = 0;
+        let remainingSegments = 0;
+        if (purgeCloud && row.storage_node === "telegram_vault") {
+          const segs = safeJsonParse(row.segments_json, []);
+          const msgIds = segs.map((s) => Number(s.tg_msg_id || 0)).filter((m) => m > 0);
+          const tgDel = await deleteTelegramMessages(env, msgIds, 35);
+          purgedSegments = tgDel.deleted;
+          remainingSegments = tgDel.remaining;
+        } else if (purgeCloud) {
+          const allNodes = getStorageNodes(env);
+          const nodeMap = new Map(allNodes.map((n) => [n.name, n]));
+          const segs = safeJsonParse(row.segments_json, []);
+          const byNode = new Map();
+          for (const s of segs) {
+            const sn = s.node || row.storage_node;
+            if (!byNode.has(sn)) byNode.set(sn, []);
+            byNode.get(sn).push(`${row.object_prefix}/${s.name}`);
+          }
+          let budget = 38; // Stay safely under Cloudflare Free 50-subrequest limit
+          for (const [sn, keys] of byNode.entries()) {
+            const target = nodeMap.get(sn);
+            if (!target || budget <= 0) {
+              remainingSegments += keys.length;
+              continue;
+            }
+            const res = await purgeShardPrefixObjects(target, keys, budget);
+            purgedSegments += res.deleted;
+            remainingSegments += res.remaining;
+            budget -= res.deleted;
+          }
+        }
+
+        // Remove DB metadata & free tracked bucket space for the Rolling Monthly Floating Pool!
+        await db.batch([
+          db.prepare("DELETE FROM video_vault WHERE id = ?").bind(vid),
+          db.prepare("DELETE FROM media_files WHERE object_key = ?").bind(row.object_prefix),
+        ]);
+        ctx.waitUntil(
+          Promise.all([
+            purgeEdgeCache(url.origin, ["/api/bootstrap"]),
+            recordAudit(db, {
+              requestId,
+              actor: owner.sub,
+              action: "vault.video_purged",
+              target: vid,
+              status: "success",
+              ipHash,
+              userAgent,
+              meta: { purged_segments: purgedSegments, remaining_segments: remainingSegments },
+            }),
+          ])
+        );
+        return withBookmark(
+          reply({
+            deleted: vid,
+            purged_segments: purgedSegments,
+            remaining_segments: remainingSegments,
+            freed_mb: Math.round((Number(row.total_size_bytes || 0) / (1024 * 1024)) * 10) / 10,
+          })
+        );
       }
 
       // PLAYBACK STEP 1: Issue Session-Bound Short-Lived Playback Token + Dynamic Watermark Payload
@@ -2051,10 +2259,11 @@ export default {
         const row = await db.prepare("SELECT * FROM video_vault WHERE id = ? AND status = 'ready'").bind(videoId).first();
         if (!row) return new Response("Video not found", { status: 404, headers: API_SECURITY_HEADERS });
 
-        const node = getStorageNodes(env).find((n) => n.name === row.storage_node);
-        if (!node) return new Response("Storage shard offline", { status: 503, headers: API_SECURITY_HEADERS });
-
-        const manifest = await buildEncryptedHlsPlaylist(url.origin, row, node, pt);
+        const allNodes = getStorageNodes(env);
+        if (row.storage_node !== "telegram_vault" && !allNodes.length) {
+          return new Response("Floating storage pool offline", { status: 503, headers: API_SECURITY_HEADERS });
+        }
+        const manifest = await buildEncryptedHlsPlaylist(url.origin, row, allNodes, pt);
         return new Response(manifest, {
           status: 200,
           headers: {
@@ -2121,6 +2330,249 @@ export default {
         });
       }
 
+      // ==================== ZERO-SIGNUP TELEGRAM ENCRYPTED VAULT (v7) ====================
+      // Public/Media route for PDF handouts & exam images stored in Telegram Vault
+      const tgFileMatch = pathname.match(/^\/api\/tg-file\/([^/]+)$/);
+      if (tgFileMatch && method === "GET") {
+        const mediaId = decodeURIComponent(tgFileMatch[1]);
+        const row = await db
+          .prepare("SELECT filename, object_key, content_type FROM media_files WHERE id = ? AND bucket = 'telegram-private-channel'")
+          .bind(mediaId)
+          .first();
+        if (!row) return new Response("File not found", { status: 404, headers: API_SECURITY_HEADERS });
+        const [fileId, tokIdx] = String(row.object_key || "").split("|");
+        const streamRes = await streamFileFromTelegram(
+          env,
+          fileId,
+          Number(tokIdx || 0),
+          row.content_type || "application/octet-stream"
+        );
+        const h = new Headers(streamRes.headers);
+        Object.entries({ ...API_SECURITY_HEADERS, ...cors }).forEach(([k, v]) => h.set(k, v));
+        h.set("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(row.filename || "file")}`);
+        return new Response(streamRes.body, { status: streamRes.status, headers: h });
+      }
+
+      // STEP 1 (Telegram Vault): Initialize encrypted HLS video record
+      if (pathname === "/api/vault/admin/tg-init-hls" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+
+        const tgCfg = getTelegramConfig(env);
+        if (!tgCfg.enabled) {
+          return reply(
+            { detail: "ابتدا TG_BOT_TOKEN و TG_CHANNEL_ID را در Cloudflare Secrets تنظیم کنید." },
+            400
+          );
+        }
+
+        const body = await readJsonWithLimit(request, 65536);
+        const title = String(body.title || "").trim().slice(0, 200);
+        const topic = String(body.topic || "ریاضی").trim().slice(0, 80);
+        const description = String(body.description || "").trim().slice(0, 2000);
+        const aesKeyHex = String(body.aes_key_hex || "").trim();
+        const aesIvHex = String(body.aes_iv_hex || "").trim().replace(/^0x/i, "");
+        const totalSizeBytes = Math.max(1, Math.floor(Number(body.total_size_bytes || 0)));
+        const durationSeconds = Math.max(0, Number(body.duration_seconds || 0));
+        const targetDuration = Math.max(2, Math.min(30, Math.ceil(Number(body.target_duration || 12))));
+        const accessTier = body.access_tier === "free" ? "free" : "locked";
+
+        if (title.length < 2) return reply({ detail: "عنوان ویدیو الزامی است." }, 400);
+        if (!/^[0-9a-fA-F]{32}$/.test(aesKeyHex) || !/^[0-9a-fA-F]{32}$/.test(aesIvHex)) {
+          return reply({ detail: "کلید AES-128 و IV نامعتبر است." }, 400);
+        }
+
+        const monthly = await getMonthlyUploadUsage(db, env);
+        if (monthly.used_bytes + totalSizeBytes > monthly.quota_bytes) {
+          return reply(
+            { detail: `سقف آپلود ماهانه (${monthly.quota_gb} گیگابایت) تکمیل می‌شود.` },
+            413
+          );
+        }
+
+        const videoId = crypto.randomUUID();
+        const monthKey = getCurrentMonthKey();
+        const encryptedKey = await encryptVideoKeyForStorage(env, aesKeyHex);
+
+        await db
+          .prepare(
+            `INSERT INTO video_vault (
+              id, title, topic, description, storage_node, provider, bucket, object_prefix,
+              encryption_mode, encrypted_aes_key, aes_iv_hex, target_duration, segments_json,
+              total_size_bytes, duration_seconds, status, upload_month, access_tier
+            ) VALUES (?, ?, ?, ?, 'telegram_vault', 'Telegram Encrypted Vault (Zero Signup)', 'telegram-private-channel', ?, 'AES-128-HLS', ?, ?, ?, '[]', ?, ?, 'uploading', ?, ?)`
+          )
+          .bind(
+            videoId,
+            title,
+            topic,
+            description,
+            `tg/${monthKey}/${videoId}`,
+            encryptedKey,
+            aesIvHex,
+            targetDuration,
+            totalSizeBytes,
+            durationSeconds,
+            monthKey,
+            accessTier
+          )
+          .run();
+
+        return withBookmark(
+          reply(
+            {
+              video_id: videoId,
+              bot_count: tgCfg.tokens.length,
+              provider: "Telegram Encrypted Vault (Zero Signup)",
+            },
+            201
+          )
+        );
+      }
+
+      // STEP 2 (Telegram Vault): Upload one AES-128 encrypted .ts chunk via Worker -> Telegram (NO VPN needed on laptop!)
+      if (pathname === "/api/vault/admin/tg-upload-chunk" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+
+        const videoId = String(request.headers.get("X-Video-Id") || "").trim();
+        const segName = String(request.headers.get("X-Seg-Name") || "seg.ts").replace(/[^a-zA-Z0-9._-]/g, "_");
+        const segIndex = Number(request.headers.get("X-Seg-Index") || 0);
+        if (!videoId) return reply({ detail: "هدر X-Video-Id ارسال نشده است." }, 400);
+
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        if (!bytes.byteLength) return reply({ detail: "قطعه خالی است." }, 400);
+
+        try {
+          const uploaded = await uploadBlobToTelegram(
+            env,
+            bytes,
+            `${videoId.slice(0, 8)}_${segName}.bin`,
+            `ML-ENC ${videoId.slice(0, 8)} #${segIndex}`,
+            segIndex
+          );
+          return withBookmark(reply({ uploaded }));
+        } catch (err) {
+          if (err?.status === 429) {
+            return reply(
+              { detail: err.message, retry_after: err.retryAfter || 5 },
+              429,
+              { "Retry-After": String(err.retryAfter || 5) }
+            );
+          }
+          throw err;
+        }
+      }
+
+      // STEP 3 (Telegram Vault): Finalize encrypted HLS video with Telegram file_ids
+      if (pathname === "/api/vault/admin/tg-finalize-hls" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+
+        const body = await readJsonWithLimit(request, 256 * 1024);
+        const videoId = String(body.video_id || "").trim();
+        const segments = Array.isArray(body.segments) ? body.segments : [];
+        if (!videoId || !segments.length) return reply({ detail: "اطلاعات سگمنت‌ها ناقص است." }, 400);
+
+        const row = await db.prepare("SELECT * FROM video_vault WHERE id = ?").bind(videoId).first();
+        if (!row) return reply({ detail: "ویدیو پیدا نشد." }, 404);
+
+        const cleanSegments = segments.map((s, idx) => ({
+          name: String(s.name || `seg_${String(idx).padStart(4, "0")}.ts`).replace(/[^a-zA-Z0-9._-]/g, "_"),
+          duration: Number(s.duration || row.target_duration || 12),
+          size_bytes: Math.max(0, Math.floor(Number(s.size_bytes || 0))),
+          tg_file_id: String(s.tg_file_id || ""),
+          tg_msg_id: Number(s.tg_msg_id || 0),
+          tg_tok_idx: Number(s.tg_tok_idx || 0),
+        }));
+
+        const actualBytes = cleanSegments.reduce((acc, s) => acc + s.size_bytes, 0) || Number(row.total_size_bytes || 0);
+        const monthKey = row.upload_month || getCurrentMonthKey();
+
+        await db.batch([
+          db
+            .prepare("UPDATE video_vault SET status = 'ready', segments_json = ?, total_size_bytes = ? WHERE id = ?")
+            .bind(JSON.stringify(cleanSegments), actualBytes, videoId),
+          db
+            .prepare(
+              `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url, upload_month)
+               VALUES (?, ?, 'vault', 'Telegram Encrypted Vault', 'telegram-private-channel', ?, ?, 'application/vnd.apple.mpegurl', ?, ?)`
+            )
+            .bind(
+              crypto.randomUUID(),
+              `${row.title}.m3u8`,
+              row.object_prefix,
+              actualBytes,
+              `/api/vault/videos/${videoId}/playlist.m3u8`,
+              monthKey
+            ),
+        ]);
+
+        await addMonthlyUploadUsage(db, actualBytes, 1, monthKey);
+        ctx.waitUntil(
+          Promise.all([
+            purgeEdgeCache(url.origin, ["/api/bootstrap"]),
+            recordAudit(db, {
+              requestId,
+              actor: owner.sub,
+              action: "vault.telegram_published",
+              target: videoId,
+              status: "success",
+              ipHash,
+              userAgent,
+              meta: { title: row.title, chunks: cleanSegments.length, size_mb: Math.round(actualBytes / (1024 * 1024)) },
+            }),
+          ])
+        );
+
+        return withBookmark(reply({ finalized: true, video_id: videoId, status: "ready" }));
+      }
+
+      // PLAYBACK STREAMING PROXY (Telegram Vault): Streams AES-128 encrypted .ts chunk to verified session ONLY
+      const tgSegMatch = pathname.match(/^\/api\/vault\/videos\/([^/]+)\/tg-seg\/(\d+)$/);
+      if (tgSegMatch && method === "GET") {
+        const videoId = decodeURIComponent(tgSegMatch[1]);
+        const segIdx = Number(tgSegMatch[2]);
+        const pt = url.searchParams.get("pt") || "";
+        const claim = await verifyPlaybackToken(env, pt, videoId);
+        if (!claim) {
+          return new Response("Invalid or expired segment token", { status: 403, headers: API_SECURITY_HEADERS });
+        }
+
+        if (claim.at === "student") {
+          const st = await verifyStudentSession(request, env, db);
+          if (!st || st.license_id !== claim.aid || st.device_hash !== claim.dev) {
+            return new Response("Session mismatch — link sharing blocked", {
+              status: 403,
+              headers: API_SECURITY_HEADERS,
+            });
+          }
+        } else if (claim.at === "owner") {
+          const ow = await verifyOwnerRequest(request, env, db);
+          if (!ow || String(ow.sid) !== claim.aid) {
+            return new Response("Owner session expired", { status: 403, headers: API_SECURITY_HEADERS });
+          }
+        }
+
+        const row = await db
+          .prepare("SELECT segments_json, status FROM video_vault WHERE id = ?")
+          .bind(videoId)
+          .first();
+        if (!row || row.status !== "ready") {
+          return new Response("Video unavailable", { status: 404, headers: API_SECURITY_HEADERS });
+        }
+        const segs = safeJsonParse(row.segments_json, []);
+        const seg = segs[segIdx];
+        if (!seg || !seg.tg_file_id) {
+          return new Response("Segment not found", { status: 404, headers: API_SECURITY_HEADERS });
+        }
+
+        const streamRes = await streamFileFromTelegram(env, seg.tg_file_id, Number(seg.tg_tok_idx || 0), "video/mp2t");
+        const h = new Headers(streamRes.headers);
+        Object.entries({ ...API_SECURITY_HEADERS, ...cors }).forEach(([k, v]) => h.set(k, v));
+        return new Response(streamRes.body, { status: streamRes.status, headers: h });
+      }
+
       // ==================== FULL JSON BACKUP (OWNER ONLY) ====================
       if (pathname === "/api/admin/backup" && method === "GET") {
         const owner = await verifyOwnerRequest(request, env, db);
@@ -2144,7 +2596,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v5.1-instant",
+            engine: "mathlab-enterprise-v7-telegram-vault",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),

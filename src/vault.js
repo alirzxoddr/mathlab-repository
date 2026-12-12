@@ -262,7 +262,7 @@ export async function verifyPlaybackToken(env, token, expectedVideoId) {
  *  - Rewrites every encrypted .ts segment to either Public URL (0ms CPU, still AES-128 ciphertext!)
  *    or batched short-lived SigV4 presigned GET URLs for private buckets.
  */
-export async function buildEncryptedHlsPlaylist(origin, videoRow, node, playbackToken) {
+export async function buildEncryptedHlsPlaylist(origin, videoRow, nodesOrNode, playbackToken) {
   const segments = JSON.parse(videoRow.segments_json || "[]");
   if (!Array.isArray(segments) || !segments.length) {
     throw new Error("ویدیو هنوز سگمنت‌های HLS ندارد.");
@@ -274,17 +274,65 @@ export async function buildEncryptedHlsPlaylist(origin, videoRow, node, playback
   const ivHex = String(videoRow.aes_iv_hex || "").replace(/^0x/i, "");
   const targetDur = Math.max(2, Math.ceil(Number(videoRow.target_duration || 12)));
 
-  let segmentUrls;
-  if (node.publicBaseUrl) {
-    // Public bucket mode: segments are still 100% AES-128-CBC encrypted ciphertext, unplayable without Edge KMS!
-    segmentUrls = await Promise.all(
-      segments.map((s) => buildPublicOrSignedUrl(node, `${videoRow.object_prefix}/${s.name}`))
-    );
-  } else {
-    // Private bucket mode: batch-sign all segments using a single cached SigningKey (<2ms CPU!)
-    const keys = segments.map((s) => `${videoRow.object_prefix}/${s.name}`);
-    segmentUrls = await presignS3UrlBatch(node, "GET", keys, 1200);
+  // Zero-Signup Telegram Encrypted Vault branch: streams ciphertext via same-origin Worker (zero bot-token leak!)
+  if (videoRow.storage_node === "telegram_vault") {
+    const lines = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      `#EXT-X-TARGETDURATION:${targetDur}`,
+      "#EXT-X-MEDIA-SEQUENCE:0",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      `#EXT-X-KEY:METHOD=AES-128,URI="${keyUri}",IV=0x${ivHex}`,
+    ];
+    for (let i = 0; i < segments.length; i++) {
+      const dur = Number(segments[i].duration || targetDur).toFixed(3);
+      lines.push(`#EXTINF:${dur},`);
+      lines.push(
+        `${origin}/api/vault/videos/${encodeURIComponent(videoRow.id)}/tg-seg/${i}?pt=${encodeURIComponent(
+          playbackToken
+        )}`
+      );
+    }
+    lines.push("#EXT-X-ENDLIST");
+    return lines.join("\n") + "\n";
   }
+
+  // Normalize node lookup map (supports both single-shard AND cross-shard floating_mesh videos!)
+  const nodeList = Array.isArray(nodesOrNode) ? nodesOrNode : [nodesOrNode].filter(Boolean);
+  const nodeMap = new Map(nodeList.map((n) => [n.name, n]));
+  const fallbackNode = nodeMap.get(videoRow.storage_node) || nodeList[0];
+
+  // Group segment indices by target shard so each shard only derives its SigV4 key ONCE (~1ms CPU)
+  const grouped = new Map();
+  for (let i = 0; i < segments.length; i++) {
+    const segNodeName = segments[i].node || videoRow.storage_node;
+    const targetNode = nodeMap.get(segNodeName) || fallbackNode;
+    if (!targetNode) throw new Error(`شارد ذخیره‌سازی (${segNodeName}) متصل نیست.`);
+    if (!grouped.has(targetNode.name)) grouped.set(targetNode.name, { node: targetNode, items: [] });
+    grouped.get(targetNode.name).items.push({ index: i, key: `${videoRow.object_prefix}/${segments[i].name}` });
+  }
+
+  const segmentUrls = new Array(segments.length);
+  await Promise.all(
+    Array.from(grouped.values()).map(async ({ node, items }) => {
+      if (node.publicBaseUrl) {
+        const urls = await Promise.all(items.map((it) => buildPublicOrSignedUrl(node, it.key)));
+        items.forEach((it, idx) => {
+          segmentUrls[it.index] = urls[idx];
+        });
+      } else {
+        const urls = await presignS3UrlBatch(
+          node,
+          "GET",
+          items.map((it) => it.key),
+          1200
+        );
+        items.forEach((it, idx) => {
+          segmentUrls[it.index] = urls[idx];
+        });
+      }
+    })
+  );
 
   const lines = [
     "#EXTM3U",

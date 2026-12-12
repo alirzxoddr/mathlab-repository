@@ -98,7 +98,40 @@ export function getStorageNodes(env) {
       region: "auto",
       publicBaseUrl: (env.R2_PUBLIC_URL || "").replace(/\/+$/, ""),
       quotaGb: Number(env.R2_QUOTA_GB || 10),
+      zeroEgress: true,
       priority: 1,
+    });
+  }
+
+  if (env.TIGRIS_BUCKET && env.TIGRIS_ACCESS_KEY && env.TIGRIS_SECRET_KEY) {
+    nodes.push({
+      name: "tigris_s3",
+      provider: "Tigris (5GB Free • No Card • Zero Egress)",
+      endpointUrl: (env.TIGRIS_ENDPOINT_URL || "https://t3.storage.dev").replace(/\/+$/, ""),
+      bucket: env.TIGRIS_BUCKET.trim(),
+      accessKey: env.TIGRIS_ACCESS_KEY.trim(),
+      secretKey: env.TIGRIS_SECRET_KEY.trim(),
+      region: (env.TIGRIS_REGION || "auto").trim(),
+      publicBaseUrl: (env.TIGRIS_PUBLIC_URL || "").replace(/\/+$/, ""),
+      quotaGb: Number(env.TIGRIS_QUOTA_GB || 5),
+      zeroEgress: true,
+      priority: 2,
+    });
+  }
+
+  if (env.FILEBASE_BUCKET && env.FILEBASE_ACCESS_KEY && env.FILEBASE_SECRET_KEY) {
+    nodes.push({
+      name: "filebase_s3",
+      provider: "Filebase (5GB Free • No Card • Zero Egress)",
+      endpointUrl: (env.FILEBASE_ENDPOINT_URL || "https://s3.filebase.com").replace(/\/+$/, ""),
+      bucket: env.FILEBASE_BUCKET.trim(),
+      accessKey: env.FILEBASE_ACCESS_KEY.trim(),
+      secretKey: env.FILEBASE_SECRET_KEY.trim(),
+      region: (env.FILEBASE_REGION || "us-east-1").trim(),
+      publicBaseUrl: (env.FILEBASE_PUBLIC_URL || "").replace(/\/+$/, ""),
+      quotaGb: Number(env.FILEBASE_QUOTA_GB || 5),
+      zeroEgress: true,
+      priority: 3,
     });
   }
 
@@ -128,7 +161,8 @@ export function getStorageNodes(env) {
       region: (env.B2_REGION || "us-west-004").trim(),
       publicBaseUrl: (env.B2_PUBLIC_URL || "").replace(/\/+$/, ""),
       quotaGb: Number(env.B2_QUOTA_GB || 10),
-      priority: 2,
+      zeroEgress: false,
+      priority: 4,
     });
   }
 
@@ -143,7 +177,8 @@ export function getStorageNodes(env) {
       region: (env.ARVAN_REGION || "ir-thr-at1").trim(),
       publicBaseUrl: (env.ARVAN_PUBLIC_URL || "").replace(/\/+$/, ""),
       quotaGb: Number(env.ARVAN_QUOTA_GB || 5),
-      priority: 3,
+      zeroEgress: false,
+      priority: 5,
     });
   }
 
@@ -488,4 +523,109 @@ export async function presignS3UrlBatch(node, method, objectKeys, expiresSeconds
       return `${endpoint.origin}${canonicalUri}?${sortedQuery}&X-Amz-Signature=${signature}`;
     })
   );
+}
+
+
+/**
+ * Floating Cloud Mesh Allocator (v6.5):
+ * Treats ALL connected free S3 shards (Backblaze B2, Tigris, Filebase, ArvanCloud, R2, OCI, Extra)
+ * as ONE continuous floating virtual drive!
+ * - If a single shard has enough free space (<95% quota), places the whole video there (prioritizing Zero-Egress).
+ * - If NO single shard has enough room (e.g., 200MB left on Tigris + 400MB on Filebase + 2GB on B2),
+ *   automatically stripes segments across multiple shards so ZERO MB of free space is ever wasted!
+ */
+export function allocateFloatingSegments(nodes, usageByBucket, segments, totalSizeBytes, preferredName = "") {
+  if (!nodes.length) return null;
+
+  // Compute real remaining bytes per shard (leave 5% safety buffer)
+  const shardPool = nodes.map((n) => {
+    const used = Number(usageByBucket?.[n.bucket]?.usedBytes || 0);
+    const cap = Math.floor(n.quotaGb * 1024 * 1024 * 1024 * 0.95);
+    return {
+      node: n,
+      freeBytes: Math.max(0, cap - used),
+    };
+  });
+
+  // 1) Explicit preferred shard
+  if (preferredName) {
+    const picked = shardPool.find((s) => s.node.name === preferredName);
+    if (picked) {
+      return {
+        mode: "single",
+        primaryNode: picked.node,
+        segments: segments.map((s) => ({ ...s, node: picked.node.name })),
+        shardBytes: { [picked.node.name]: totalSizeBytes },
+      };
+    }
+  }
+
+  // 2) Single-shard fast placement (prefers Zero-Egress & higher priority if it fits)
+  const singleFit = shardPool.find((s) => s.freeBytes >= totalSizeBytes);
+  if (singleFit) {
+    return {
+      mode: "single",
+      primaryNode: singleFit.node,
+      segments: segments.map((s) => ({ ...s, node: singleFit.node.name })),
+      shardBytes: { [singleFit.node.name]: totalSizeBytes },
+    };
+  }
+
+  // 3) Cross-Shard Floating Striping: seamlessly spills segments across shards!
+  const avgSegBytes = Math.max(1, Math.ceil(totalSizeBytes / Math.max(1, segments.length)));
+  const ordered = [...shardPool].sort((a, b) => b.freeBytes - a.freeBytes);
+  const shardBytes = {};
+  let cursor = 0;
+
+  const assigned = segments.map((s) => {
+    const segEst = Math.max(1, Number(s.size_bytes || avgSegBytes));
+    // Advance cursor if current shard doesn't have enough free space and another shard does
+    let chosen = ordered[cursor];
+    if (chosen.freeBytes < segEst) {
+      const nextIdx = ordered.findIndex((sh) => sh.freeBytes >= segEst);
+      if (nextIdx !== -1) {
+        cursor = nextIdx;
+        chosen = ordered[cursor];
+      } else {
+        // Pick shard with maximum remaining room
+        ordered.sort((a, b) => b.freeBytes - a.freeBytes);
+        cursor = 0;
+        chosen = ordered[0];
+      }
+    }
+    chosen.freeBytes = Math.max(0, chosen.freeBytes - segEst);
+    shardBytes[chosen.node.name] = (shardBytes[chosen.node.name] || 0) + segEst;
+    return { ...s, node: chosen.node.name };
+  });
+
+  const uniqueNodes = Object.keys(shardBytes);
+  return {
+    mode: uniqueNodes.length > 1 ? "floating_striped" : "single",
+    primaryNode: ordered[0].node,
+    segments: assigned,
+    shardBytes,
+  };
+}
+
+/**
+ * Deletes a single object from an S3-compatible shard (used for Rolling Monthly Space Reclamation).
+ */
+export async function deleteObjectFromS3(node, objectKey) {
+  const res = await signedS3Fetch(node, "DELETE", objectKey);
+  return res.ok || res.status === 404;
+}
+
+/**
+ * Deletes a list of object keys from a shard in bounded parallel batches (respects Workers 50-subrequest limit).
+ */
+export async function purgeShardPrefixObjects(node, objectKeys, maxCount = 40) {
+  const slice = objectKeys.slice(0, maxCount);
+  let deleted = 0;
+  // Run in batches of 8 concurrent DELETE calls
+  for (let i = 0; i < slice.length; i += 8) {
+    const chunk = slice.slice(i, i + 8);
+    const results = await Promise.all(chunk.map((k) => deleteObjectFromS3(node, k).catch(() => false)));
+    deleted += results.filter(Boolean).length;
+  }
+  return { deleted, remaining: Math.max(0, objectKeys.length - slice.length) };
 }

@@ -607,6 +607,7 @@
       loadSecurityPanel();
       loadVaultQuota();
       loadAccessCodes();
+      loadAdminVaultVideos();
     } catch {
       $("adminLoginCard").classList.remove("hidden");
       $("adminDashboard").classList.add("hidden");
@@ -1225,6 +1226,53 @@
   }
 
   // ---- OWNER: 100GB/MO QUOTA & ACCESS CODE MANAGER ----
+
+  async function loadAdminVaultVideos() {
+    const box = $("adminVaultListBox");
+    if (!box) return;
+    try {
+      const data = await apiFetch("/api/vault/videos");
+      const vids = data.videos || [];
+      if (!vids.length) {
+        box.innerHTML = "";
+        return;
+      }
+      box.innerHTML = `
+        <h4 class="mt-12">ویدیوهای موجود روی فضای ابری شناور (حذف = آزادسازی فوری فضا):</h4>
+        <table>
+          <thead><tr><th>عنوان</th><th>شارد / ابر</th><th>حجم</th><th>قفل</th><th>عملیات</th></tr></thead>
+          <tbody>
+            ${vids
+              .map(
+                (v) => `<tr>
+                  <td>${esc(v.title)}</td>
+                  <td>${esc(v.provider)}</td>
+                  <td>${Number(v.size_mb)} MB</td>
+                  <td>${v.is_locked ? "🔒 قفل‌دار" : "رایگان"}</td>
+                  <td><button class="btn danger sm" data-action="purge-vault-video" data-id="${esc(v.id)}">🗑️ حذف و آزادسازی فضا</button></td>
+                </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>`;
+    } catch {}
+  }
+
+  async function purgeVaultVideo(id) {
+    if (!confirm("این ویدیو از دیتابیس و تکه‌های آن از فضای ابری حذف شود تا فضا برای ماه بعد آزاد شود؟")) return;
+    try {
+      const res = await apiFetch(`/api/vault/admin/videos/${encodeURIComponent(id)}?purge_cloud=true`, {
+        method: "DELETE",
+      });
+      alert(`✅ حذف شد! حدود ${res.freed_mb} MB فضا آزاد شد (${res.purged_segments} تکه از فضای ابری پاک شد).`);
+      loadVaultQuota();
+      loadStorageStatus();
+      loadVaultVideos();
+    } catch (e) {
+      alert(e.message);
+    }
+  }
+
   async function loadVaultQuota() {
     const box = $("vaultQuotaBox");
     if (!box) return;
@@ -1363,7 +1411,8 @@
       case "play-vault": return playVaultVideo(btn.dataset.id);
       case "close-vault-player": return closeVaultPlayer();
       case "student-logout": return handleStudentLogout();
-      case "refresh-vault-quota": return loadVaultQuota();
+      case "refresh-vault-quota": loadVaultQuota(); return loadAdminVaultVideos();
+      case "purge-vault-video": return purgeVaultVideo(btn.dataset.id);
       case "create-access-code": return createAccessCode();
       case "refresh-access-codes": return loadAccessCodes();
       case "revoke-code": return revokeAccessCode(btn.dataset.id);

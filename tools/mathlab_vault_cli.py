@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 """
-MATHLAB Video Vault v5 — Automated FFmpeg AES-128 HLS Packager & Sharded Cloud Uploader
-Zero external pip dependencies (uses Python 3 standard library + FFmpeg).
+MATHLAB Video Vault v7 — Zero-Signup Telegram & Floating S3 Encrypted HLS Uploader
+Zero external pip dependencies (Python 3 standard library + FFmpeg).
 
-What it does automatically on your laptop:
-  1. Compresses 300MB math whiteboard recordings by 70%-85% using H.264 (-tune stillimage, CRF 27)
-     OR camera mode (CRF 24) so 100 GB/month of raw recordings fits comfortably in ~15-25 GB!
-  2. Generates a cryptographic 16-byte AES-128 key + 16-byte IV.
-  3. Splits & encrypts the video into 12-second AES-128-CBC HLS .ts chunks via FFmpeg.
-  4. Authenticates to your MATHLAB Edge v5 site, stores the key envelope-encrypted in Edge KMS (D1),
-     checks your 100 GB/month quota, uploads all encrypted chunks in parallel (6 threads with retry)
-     directly to your best available S3 shard (R2 / B2 / Oracle OCI / ArvanCloud), and publishes!
-  5. Securely wipes temporary local encryption key & chunk files.
+Supports TWO modes automatically (`--backend auto`):
+  1. Telegram Encrypted Vault (DEFAULT — Zero external signups, works without VPN via your Cloudflare Worker!)
+  2. Multi-Cloud Floating S3 Mesh (Backblaze B2 / Tigris / Filebase / ArvanCloud / R2)
 """
 
 import argparse
@@ -54,7 +48,6 @@ def run_ffmpeg_encrypt(input_file: Path, out_dir: Path, mode: str, key_bytes: by
     key_file = out_dir / "enc.key"
     key_file.write_bytes(key_bytes)
     key_info = out_dir / "enc.keyinfo"
-    # Placeholder URI is rewritten dynamically per viewer by Edge KMS!
     key_info.write_text(
         f"https://kms.mathlab.invalid/key\n{key_file.resolve()}\n{iv_hex}\n",
         encoding="utf-8",
@@ -64,7 +57,6 @@ def run_ffmpeg_encrypt(input_file: Path, out_dir: Path, mode: str, key_bytes: by
     seg_pattern = str(out_dir / "seg_%04d.ts")
 
     if mode == "math":
-        # Optimized for digital whiteboard / tablet math teaching (massive size reduction + crisp text!)
         video_args = [
             "-c:v", "libx264", "-tune", "stillimage", "-crf", "27", "-preset", "medium",
             "-pix_fmt", "yuv420p", "-vf", "scale='min(1280,iw)':-2,fps=20",
@@ -79,7 +71,6 @@ def run_ffmpeg_encrypt(input_file: Path, out_dir: Path, mode: str, key_bytes: by
             "-c:a", "aac", "-b:a", "96k",
         ]
     else:
-        # Remux copy (instant, no re-encoding)
         video_args = ["-c:v", "copy", "-c:a", "copy"]
 
     cmd = [
@@ -93,10 +84,10 @@ def run_ffmpeg_encrypt(input_file: Path, out_dir: Path, mode: str, key_bytes: by
         "-hls_segment_filename", seg_pattern,
         str(m3u8_out),
     ]
-    print(f"[1/4] Packaging & AES-128 encrypting ({mode} profile)...")
+    print(f"[1/4] Compressing & AES-128 encrypting ({mode} profile)...")
     res = subprocess.run(cmd)
     if res.returncode != 0:
-        raise RuntimeError("FFmpeg failed! Make sure FFmpeg is installed (winget install Gyan.FFmpeg).")
+        raise RuntimeError("FFmpeg failed! Install on Windows via: winget install Gyan.FFmpeg")
     return m3u8_out
 
 
@@ -106,23 +97,71 @@ class ApiClient:
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
 
+    def get_json(self, path: str):
+        req = urllib.request.Request(
+            self.base_url + path,
+            headers={"User-Agent": "MATHLAB-Vault-CLI/7.0"},
+            method="GET",
+        )
+        with self.opener.open(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def post_json(self, path: str, payload: dict):
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.base_url + path,
             data=data,
-            headers={"Content-Type": "application/json", "User-Agent": "MATHLAB-Vault-CLI/5.0"},
+            headers={"Content-Type": "application/json", "User-Agent": "MATHLAB-Vault-CLI/7.0"},
             method="POST",
         )
         try:
-            with self.opener.open(req, timeout=60) as resp:
+            with self.opener.open(req, timeout=90) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"API {path} failed ({e.code}): {err_body}")
 
+    def upload_tg_chunk_with_retry(self, video_id: str, seg_index: int, seg_path: Path, max_retries: int = 6):
+        raw = seg_path.read_bytes()
+        if len(raw) > 18 * 1024 * 1024:
+            raise RuntimeError(f"Chunk {seg_path.name} exceeds 18 MB Telegram getFile limit!")
+        for attempt in range(1, max_retries + 1):
+            req = urllib.request.Request(
+                self.base_url + "/api/vault/admin/tg-upload-chunk",
+                data=raw,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Video-Id": video_id,
+                    "X-Seg-Name": seg_path.name,
+                    "X-Seg-Index": str(seg_index),
+                    "User-Agent": "MATHLAB-Vault-CLI/7.0",
+                },
+                method="POST",
+            )
+            try:
+                with self.opener.open(req, timeout=120) as resp:
+                    return json.loads(resp.read().decode("utf-8"))["uploaded"]
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace")
+                if e.code == 429:
+                    wait_s = 5
+                    try:
+                        wait_s = max(2, int(json.loads(body).get("retry_after", 5))) + 1
+                    except Exception:
+                        pass
+                    print(f"      [Rate Limit] Telegram asked to wait {wait_s}s...")
+                    time.sleep(wait_s)
+                    continue
+                if attempt == max_retries:
+                    raise RuntimeError(f"Chunk {seg_path.name} failed ({e.code}): {body}")
+                time.sleep(2 * attempt)
+            except Exception as e:
+                if attempt == max_retries:
+                    raise RuntimeError(f"Chunk {seg_path.name} failed: {e}")
+                time.sleep(2 * attempt)
 
-def put_segment_with_retry(upload_url: str, file_path: Path, retries: int = 4):
+
+def put_s3_segment_with_retry(upload_url: str, file_path: Path, retries: int = 4):
     data = file_path.read_bytes()
     for attempt in range(1, retries + 1):
         try:
@@ -138,18 +177,19 @@ def put_segment_with_retry(upload_url: str, file_path: Path, retries: int = 4):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="MATHLAB v5 Encrypted HLS Video Packager & Uploader")
+    parser = argparse.ArgumentParser(description="MATHLAB v7 Encrypted HLS Video Packager & Uploader")
     parser.add_argument("video", help="Path to source MP4/MKV/MOV video file")
-    parser.add_argument("--site", help="Your live MATHLAB URL, e.g. https://mathlab-enterprise.xxx.workers.dev")
-    parser.add_argument("--user", default="admin", help="Owner username (default: admin)")
-    parser.add_argument("--password", help="Owner password (prompted securely if omitted)")
-    parser.add_argument("--title", help="Video lesson title (defaults to filename)")
+    parser.add_argument("--site", help="Your live MATHLAB URL")
+    parser.add_argument("--user", default="admin", help="Owner username")
+    parser.add_argument("--password", help="Owner password")
+    parser.add_argument("--title", help="Video lesson title")
     parser.add_argument("--topic", default="مثلثات", help="Math topic tag")
     parser.add_argument("--desc", default="", help="Lesson description")
-    parser.add_argument("--mode", choices=["math", "camera", "copy"], default="math", help="Compression profile")
-    parser.add_argument("--tier", choices=["locked", "free"], default="locked", help="locked = requires Student Access Code")
+    parser.add_argument("--mode", choices=["math", "camera", "copy"], default="math")
+    parser.add_argument("--tier", choices=["locked", "free"], default="locked")
+    parser.add_argument("--backend", choices=["auto", "telegram", "s3"], default="auto")
     parser.add_argument("--node", default="", help="Optional preferred S3 shard name")
-    parser.add_argument("--threads", type=int, default=6, help="Parallel chunk upload threads (default: 6)")
+    parser.add_argument("--threads", type=int, default=6)
     args = parser.parse_args()
 
     src_path = Path(args.video).resolve()
@@ -167,14 +207,16 @@ def main():
     iv_hex = secrets.token_bytes(16).hex()
 
     orig_mb = src_path.stat().st_size / (1024 * 1024)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="mathlab_vault_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mathlab_v7_"))
     try:
         m3u8_path = run_ffmpeg_encrypt(src_path, tmp_dir, args.mode, key_bytes, iv_hex)
         segments, max_dur, total_dur = parse_m3u8_segments(m3u8_path)
         if not segments:
             raise RuntimeError("No HLS segments were generated!")
 
-        total_bytes = sum((tmp_dir / s["name"]).stat().st_size for s in segments)
+        for s in segments:
+            s["size_bytes"] = (tmp_dir / s["name"]).stat().st_size
+        total_bytes = sum(s["size_bytes"] for s in segments)
         out_mb = total_bytes / (1024 * 1024)
         saving_pct = max(0.0, (1.0 - (out_mb / max(0.01, orig_mb))) * 100)
         print(
@@ -182,66 +224,120 @@ def main():
         )
 
         api = ApiClient(site_url)
-        print("[3/4] Logging into MATHLAB Edge KMS & registering AES-128 key...")
+        print("[3/4] Logging into MATHLAB Edge KMS...")
         api.post_json("/api/auth/login", {"username": args.user, "password": password})
 
-        init = api.post_json(
-            "/api/vault/admin/init-hls",
-            {
-                "title": title,
-                "topic": topic,
-                "description": args.desc,
-                "aes_key_hex": key_hex,
-                "aes_iv_hex": iv_hex,
-                "total_size_bytes": total_bytes,
-                "duration_seconds": total_dur,
-                "target_duration": max_dur,
-                "access_tier": args.tier,
-                "preferred_node": args.node,
-                "segments": segments,
-            },
-        )
+        chosen_backend = args.backend
+        if chosen_backend == "auto":
+            quota_info = api.get_json("/api/vault/quota")
+            shard_names = [sh["name"] for sh in quota_info.get("shards", [])]
+            chosen_backend = "telegram" if "telegram_vault" in shard_names else "s3"
 
-        video_id = init["video_id"]
-        print(f"      Assigned Shard: {init['provider']} (bucket: {init['bucket']}) | Video ID: {video_id}")
-
-        # Collect all presigned PUT URLs (80 per batch)
-        url_map = {item["name"]: item["upload_url"] for item in init.get("signed_batch", [])}
-        remaining_names = [s["name"] for s in segments if s["name"] not in url_map]
-        for i in range(0, len(remaining_names), 80):
-            batch = remaining_names[i : i + 80]
-            more = api.post_json(
-                "/api/vault/admin/sign-segments",
-                {"video_id": video_id, "segment_names": batch},
+        if chosen_backend == "telegram":
+            init = api.post_json(
+                "/api/vault/admin/tg-init-hls",
+                {
+                    "title": title,
+                    "topic": topic,
+                    "description": args.desc,
+                    "aes_key_hex": key_hex,
+                    "aes_iv_hex": iv_hex,
+                    "total_size_bytes": total_bytes,
+                    "duration_seconds": total_dur,
+                    "target_duration": max_dur,
+                    "access_tier": args.tier,
+                },
             )
-            for item in more.get("signed_batch", []):
-                url_map[item["name"]] = item["upload_url"]
+            video_id = init["video_id"]
+            bot_count = max(1, int(init.get("bot_count", 1)))
+            # Telegram group/channel limit is ~20 msgs/min (~3.1s/msg) per bot; pace gently to avoid 429!
+            pace_sec = max(0.5, 3.1 / bot_count)
+            print(f"[4/4] Uploading {len(segments)} AES-128 chunks to Telegram Encrypted Vault ({bot_count} bot, pacing {pace_sec:.1f}s)...")
 
-        print(f"[4/4] Uploading {len(segments)} AES-128 encrypted chunks ({args.threads} parallel threads)...")
-        done_count = 0
-        done_bytes = 0
-        t0 = time.time()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.threads)) as pool:
-            futs = {
-                pool.submit(put_segment_with_retry, url_map[s["name"]], tmp_dir / s["name"]): s["name"]
-                for s in segments
-            }
-            for fut in concurrent.futures.as_completed(futs):
-                done_bytes += fut.result()
-                done_count += 1
-                if done_count % 5 == 0 or done_count == len(segments):
-                    spd = (done_bytes / (1024 * 1024)) / max(0.2, time.time() - t0)
-                    pct = int((done_count / len(segments)) * 100)
-                    print(f"      Progress: {pct:3d}% ({done_count}/{len(segments)} chunks) | {spd:.2f} MB/s")
+            t0 = time.time()
+            done_bytes = 0
+            final_segs = []
+            for idx, s in enumerate(segments):
+                step_t = time.time()
+                res = api.upload_tg_chunk_with_retry(video_id, idx, tmp_dir / s["name"])
+                done_bytes += s["size_bytes"]
+                final_segs.append(
+                    {
+                        "name": s["name"],
+                        "duration": s["duration"],
+                        "size_bytes": s["size_bytes"],
+                        "tg_file_id": res["file_id"],
+                        "tg_msg_id": res["message_id"],
+                        "tg_tok_idx": res["token_index"],
+                    }
+                )
+                pct = int(((idx + 1) / len(segments)) * 100)
+                spd = (done_bytes / (1024 * 1024)) / max(0.2, time.time() - t0)
+                print(f"      Progress: {pct:3d}% ({idx + 1}/{len(segments)} chunks) | {spd:.2f} MB/s")
+                elapsed = time.time() - step_t
+                if idx + 1 < len(segments) and elapsed < pace_sec:
+                    time.sleep(pace_sec - elapsed)
 
-        api.post_json(
-            "/api/vault/admin/finalize-hls",
-            {"video_id": video_id, "actual_size_bytes": done_bytes},
-        )
-        print("\n✅ SUCCESS! Locked AES-128 video is now LIVE in MATHLAB Video Vault!")
-        print(f"   Title: {title} | Tier: {args.tier} | Size: {out_mb:.1f} MB | ID: {video_id}")
+            api.post_json(
+                "/api/vault/admin/tg-finalize-hls",
+                {"video_id": video_id, "segments": final_segs},
+            )
+            print("\n✅ SUCCESS! Locked AES-128 video is LIVE on Telegram Encrypted Vault (0 external signups)!")
+            print(f"   Title: {title} | Tier: {args.tier} | Size: {out_mb:.1f} MB | ID: {video_id}")
+        else:
+            init = api.post_json(
+                "/api/vault/admin/init-hls",
+                {
+                    "title": title,
+                    "topic": topic,
+                    "description": args.desc,
+                    "aes_key_hex": key_hex,
+                    "aes_iv_hex": iv_hex,
+                    "total_size_bytes": total_bytes,
+                    "duration_seconds": total_dur,
+                    "target_duration": max_dur,
+                    "access_tier": args.tier,
+                    "preferred_node": args.node,
+                    "segments": segments,
+                },
+            )
+            video_id = init["video_id"]
+            print(f"      Assigned Shard: {init['provider']} | Video ID: {video_id}")
+            url_map = {item["name"]: item["upload_url"] for item in init.get("signed_batch", [])}
+            remaining_names = [s["name"] for s in segments if s["name"] not in url_map]
+            for i in range(0, len(remaining_names), 80):
+                batch = remaining_names[i : i + 80]
+                more = api.post_json(
+                    "/api/vault/admin/sign-segments",
+                    {"video_id": video_id, "segment_names": batch},
+                )
+                for item in more.get("signed_batch", []):
+                    url_map[item["name"]] = item["upload_url"]
+
+            print(f"[4/4] Uploading {len(segments)} AES-128 chunks to S3 Mesh ({args.threads} parallel threads)...")
+            done_count = 0
+            done_bytes = 0
+            t0 = time.time()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.threads)) as pool:
+                futs = {
+                    pool.submit(put_s3_segment_with_retry, url_map[s["name"]], tmp_dir / s["name"]): s["name"]
+                    for s in segments
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    done_bytes += fut.result()
+                    done_count += 1
+                    if done_count % 5 == 0 or done_count == len(segments):
+                        spd = (done_bytes / (1024 * 1024)) / max(0.2, time.time() - t0)
+                        pct = int((done_count / len(segments)) * 100)
+                        print(f"      Progress: {pct:3d}% ({done_count}/{len(segments)} chunks) | {spd:.2f} MB/s")
+
+            api.post_json(
+                "/api/vault/admin/finalize-hls",
+                {"video_id": video_id, "actual_size_bytes": done_bytes},
+            )
+            print("\n✅ SUCCESS! Locked AES-128 video is LIVE on S3 Floating Mesh!")
+            print(f"   Title: {title} | Tier: {args.tier} | Size: {out_mb:.1f} MB | ID: {video_id}")
     finally:
-        # Securely remove temporary local encryption key & segments
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
