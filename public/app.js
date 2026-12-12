@@ -11,7 +11,7 @@
   const API = window.location.origin;
   const DRAFT_KEY = "mathlab_active_exam_draft_v4";
   const QUEUE_KEY = "mathlab_pending_submissions_v4";
-  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v84";
+  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v85";
   const THEME_KEY = "mathlab_theme_v71";
   const DEVICE_ID_KEY = "mathlab_device_fingerprint_v5";
 
@@ -28,6 +28,11 @@
   let selectedGatewayId = "";
   let activeSmartOrder = null;
   let activeC2cQuote = null;
+  let chatConfigCache = null;
+  let adminChatSessions = [];
+  let activeAdminChatId = '';
+  let activeAdminChatLastId = 0;
+  let adminChatPollTimer = null;
   let smartPollTimer = null;
   let smartTickTimer = null;
 
@@ -259,13 +264,22 @@
   }
 
   function showAdminSection(secKey) {
-    ["courses", "orders", "overview", "codes", "content", "reports"].forEach((k) => {
+    ["courses", "orders", "overview", "codes", "content", "chat", "reports"].forEach((k) => {
       const el = $("admin-sec-" + k);
       if (el) el.classList.toggle("hidden", k !== secKey);
     });
     document.querySelectorAll("[data-admin-sec]").forEach((b) => {
       b.classList.toggle("active", b.dataset.adminSec === secKey);
     });
+    clearInterval(adminChatPollTimer);
+    if (secKey === "chat") {
+      loadAdminChatSessions();
+      loadAdminChatSettings();
+      adminChatPollTimer = setInterval(() => {
+        loadAdminChatSessions(true);
+        if (activeAdminChatId) pollActiveAdminChatDelta();
+      }, 4000);
+    }
   }
 
   function showUserSection(secKey) {
@@ -967,6 +981,7 @@
       loadAdminStudents();
       loadAdminPaymentSettings();
       loadAdminBlacklist();
+      loadAdminChatSessions(true);
     } catch {
       $("adminLoginCard").classList.remove("hidden");
       $("adminDashboard").classList.add("hidden");
@@ -2377,6 +2392,181 @@
     }
   }
 
+
+  // ==================== v8.5 ADMIN LIVE CHAT INBOX & WIDGET SETTINGS ====================
+  async function loadAdminChatSessions(silent = false) {
+    const box = $("adminChatSessionsList");
+    try {
+      const data = await apiFetch("/api/admin/chat/sessions");
+      adminChatSessions = data.sessions || [];
+      const totalUnread = Number(data.total_unread || 0);
+      const badge = $("adminChatUnreadBadge");
+      if (badge) {
+        badge.textContent = toFaDigits(totalUnread);
+        badge.classList.toggle("hidden", totalUnread <= 0);
+      }
+      if (!box) return;
+      if (!adminChatSessions.length) {
+        box.innerHTML = '<p class="card-sub" style="padding:16px;">هنوز هیچ گفتگویی در چت زنده سایت ثبت نشده است.</p>';
+        return;
+      }
+      box.innerHTML = adminChatSessions
+        .map(
+          (s) => `
+          <button type="button" class="admin-chat-item ${activeAdminChatId === s.id ? "active" : ""}" data-action="open-admin-chat" data-id="${esc(s.id)}">
+            <div class="card-row">
+              <strong>${esc(s.visitor_name)}</strong>
+              ${Number(s.unread_admin || 0) > 0 ? `<span class="badge bad">${toFaDigits(s.unread_admin)} جدید</span>` : `<span class="badge ${s.status === "open" ? "ok" : "neutral"}">${s.status === "open" ? "باز" : "بسته"}</span>`}
+            </div>
+            <div class="card-sub tnum"><code>${esc(s.short_code)}</code> • ${esc(s.visitor_phone)}</div>
+            <div class="card-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(s.last_message_preview || "")}</div>
+          </button>`
+        )
+        .join("");
+    } catch (e) {
+      if (!silent && box) box.innerHTML = `<div class="msg err" style="margin:12px;">${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderAdminChatMessageHtml(m) {
+    const isAdmin = m.sender === "admin" || m.sender === "system";
+    const imgHtml = m.attachment_url
+      ? `<div><a href="${esc(safeHref(m.attachment_url))}" target="_blank" rel="noopener noreferrer"><img src="${esc(safeHref(m.attachment_url))}" style="max-width:220px;border-radius:8px;margin-top:6px;" alt="پیوست" /></a></div>`
+      : "";
+    return `
+      <div class="mlchat-row ${isAdmin ? "is-user" : "is-bot"}">
+        <div class="mlchat-bubble" style="max-width:82%;">
+          <div style="font-size:0.72rem;font-weight:800;opacity:0.85;">${esc(m.sender_name || (isAdmin ? "پشتیبانی مثلب" : "دانش‌آموز"))}</div>
+          ${m.body ? `<div>${esc(m.body).replace(/\n/g, "<br/>")}</div>` : ""}
+          ${imgHtml}
+          <div class="mlchat-bubble-meta"><span>${esc(new Date(m.created_at).toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" }))}</span></div>
+        </div>
+      </div>`;
+  }
+
+  async function openAdminChatSession(sessionId) {
+    activeAdminChatId = sessionId;
+    activeAdminChatLastId = 0;
+    const thread = $("adminChatThread");
+    const inp = $("adminChatReplyInput");
+    const btn = $("adminChatReplyBtn");
+    if (thread) thread.innerHTML = '<p class="card-sub" style="text-align:center;">در حال بارگذاری پیام‌ها...</p>';
+    try {
+      const data = await apiFetch(`/api/admin/chat/sessions/${encodeURIComponent(sessionId)}/messages?after_id=0`);
+      const s = data.session;
+      const msgs = data.messages || [];
+      $("adminChatActiveTitle").textContent = `${s.visitor_name} (${s.visitor_phone}) — ${s.short_code}`;
+      $("adminChatActiveActions").innerHTML = `
+        <button type="button" class="btn secondary sm" data-action="toggle-admin-chat-status" data-id="${esc(s.id)}" data-next="${s.status === "open" ? "closed" : "open"}">${s.status === "open" ? "بستن گفتگو" : "بازگشایی گفتگو"}</button>`;
+      if (thread) {
+        thread.innerHTML = msgs.map(renderAdminChatMessageHtml).join("") || '<p class="card-sub">هنوز پیامی ارسال نشده است.</p>';
+        thread.scrollTop = thread.scrollHeight;
+      }
+      if (msgs.length) activeAdminChatLastId = Number(msgs[msgs.length - 1].id || 0);
+      if (inp) { inp.disabled = false; inp.focus(); }
+      if (btn) btn.disabled = false;
+      loadAdminChatSessions(true);
+    } catch (e) {
+      if (thread) thread.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function pollActiveAdminChatDelta() {
+    if (!activeAdminChatId) return;
+    try {
+      const data = await apiFetch(
+        `/api/admin/chat/sessions/${encodeURIComponent(activeAdminChatId)}/messages?after_id=${activeAdminChatLastId}`
+      );
+      const msgs = data.messages || [];
+      if (!msgs.length) return;
+      const thread = $("adminChatThread");
+      if (thread) {
+        msgs.forEach((m) => {
+          thread.insertAdjacentHTML("beforeend", renderAdminChatMessageHtml(m));
+          if (Number(m.id) > activeAdminChatLastId) activeAdminChatLastId = Number(m.id);
+        });
+        thread.scrollTop = thread.scrollHeight;
+      }
+    } catch {}
+  }
+
+  async function sendAdminChatReply(e) {
+    if (e) e.preventDefault();
+    if (!activeAdminChatId) return;
+    const inp = $("adminChatReplyInput");
+    const text = (inp?.value || "").trim();
+    if (!text) return;
+    inp.value = "";
+    try {
+      const res = await apiFetch(`/api/admin/chat/sessions/${encodeURIComponent(activeAdminChatId)}/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ body: text }),
+      });
+      const m = res.message;
+      const thread = $("adminChatThread");
+      if (thread && m) {
+        thread.insertAdjacentHTML("beforeend", renderAdminChatMessageHtml(m));
+        thread.scrollTop = thread.scrollHeight;
+        if (Number(m.id) > activeAdminChatLastId) activeAdminChatLastId = Number(m.id);
+      }
+      loadAdminChatSessions(true);
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+
+  async function toggleAdminChatStatus(sid, nextStatus) {
+    await apiFetch(`/api/admin/chat/sessions/${encodeURIComponent(sid)}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: nextStatus }),
+    });
+    openAdminChatSession(sid);
+  }
+
+  async function loadAdminChatSettings() {
+    try {
+      const data = await apiFetch("/api/admin/chat/settings");
+      const s = data.settings || {};
+      if ($("csChatEnabled")) $("csChatEnabled").checked = s.chat_enabled !== false;
+      if ($("csChatOnline")) $("csChatOnline").checked = s.chat_online !== false;
+      if ($("csChatTitle")) $("csChatTitle").value = s.chat_title || "پشتیبانی مثلب";
+      if ($("csChatSubtitle")) $("csChatSubtitle").value = s.chat_subtitle || "";
+      if ($("csChatWelcome")) $("csChatWelcome").value = s.chat_welcome || "";
+      if ($("csChatOfflineNote")) $("csChatOfflineNote").value = s.chat_offline_note || "";
+      if ($("csChatFaqsJson")) $("csChatFaqsJson").value = JSON.stringify(s.chat_faq_items || [], null, 2);
+    } catch {}
+  }
+
+  async function saveAdminChatSettings() {
+    const msg = $("adminChatSettingsMsg");
+    msg.innerHTML = "";
+    try {
+      let faqs = [];
+      const rawFaq = ($("csChatFaqsJson")?.value || "").trim();
+      if (rawFaq) faqs = JSON.parse(rawFaq);
+      const res = await apiFetch("/api/admin/chat/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_enabled: $("csChatEnabled").checked,
+          chat_online: $("csChatOnline").checked,
+          chat_title: $("csChatTitle").value.trim(),
+          chat_subtitle: $("csChatSubtitle").value.trim(),
+          chat_welcome: $("csChatWelcome").value.trim(),
+          chat_offline_note: $("csChatOfflineNote").value.trim(),
+          chat_faq_items: faqs,
+        }),
+      });
+      chatConfigCache = res.settings;
+      window.dispatchEvent(new CustomEvent("mathlab:bootstrap-ready"));
+      msg.innerHTML = '<div class="msg ok">تنظیمات چت آنلاین سایت با موفقیت ذخیره و اعمال شد!</div>';
+    } catch (e) {
+      msg.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
+    }
+  }
+
   async function setupAdminTelegramWebhook() {
     const msg = $("tgApprovalMsg");
     msg.innerHTML = '<div class="msg ok">در حال ثبت وبهوک امن در تلگرام و ساخت لینک اتصال...</div>';
@@ -3068,6 +3258,18 @@
       case "test-tg-button": return sendAdminTelegramTestButton();
       case "refresh-blacklist": return loadAdminBlacklist();
       case "unban-blacklist": return removeBlacklistItem(btn.dataset.id);
+      case "refresh-admin-chats": return loadAdminChatSessions();
+      case "open-admin-chat": return openAdminChatSession(btn.dataset.id);
+      case "toggle-admin-chat-status": return toggleAdminChatStatus(btn.dataset.id, btn.dataset.next);
+      case "admin-chat-canned": {
+        const inp = $("adminChatReplyInput");
+        if (inp && !inp.disabled) {
+          inp.value = btn.dataset.text || "";
+          inp.focus();
+        }
+        return;
+      }
+      case "save-chat-settings": return saveAdminChatSettings();
       case "copy-input": {
         const target = $(btn.dataset.target || "");
         if (target) copyText(target.value, btn);
@@ -3117,6 +3319,19 @@
     $("userLoginForm").addEventListener("submit", doUserLogin);
     $("userRegisterForm").addEventListener("submit", doUserRegister);
     $("userProfileForm").addEventListener("submit", doUserProfileUpdate);
+    if ($("adminChatReplyForm")) $("adminChatReplyForm").addEventListener("submit", sendAdminChatReply);
+
+    // Shared bridge for public/chat.js (0ms live access to courses, exams, user & modals)
+    window.MATHLAB_BRIDGE = {
+      getCourses: () => coursesCache,
+      getExams: () => examsCache,
+      getUser: () => currentUser,
+      getUserOrders: () => userOrders,
+      getChatConfig: () => chatConfigCache,
+      showTab: (t) => showTab(t),
+      openCheckout: (cid) => openCheckoutModal(cid),
+      startExam: (eid) => startExam(eid),
+    };
     if ($("courseSearchInput")) {
       $("courseSearchInput").addEventListener("input", (e) => {
         courseSearchQuery = e.target.value || "";
@@ -3164,6 +3379,7 @@
       const cached = JSON.parse(localStorage.getItem(BOOT_CACHE_KEY) || "null");
       if (cached) {
         if (cached.payment_config) paymentConfig = cached.payment_config;
+        if (cached.chat_config) chatConfigCache = cached.chat_config;
         renderCoursesStorefront(cached.courses || []);
         renderExamsList(cached.exams);
         vaultVideosCache = cached.vault_videos || [];
@@ -3182,6 +3398,8 @@
     apiFetch("/api/bootstrap")
       .then((boot) => {
         if (boot.payment_config) paymentConfig = boot.payment_config;
+        if (boot.chat_config) chatConfigCache = boot.chat_config;
+        window.dispatchEvent(new CustomEvent('mathlab:bootstrap-ready'));
         renderCoursesStorefront(boot.courses || []);
         renderExamsList(boot.exams);
         vaultVideosCache = boot.vault_videos || [];
@@ -3198,6 +3416,7 @@
             JSON.stringify({
               courses: boot.courses || [],
               payment_config: boot.payment_config || { gateways: [], card_to_card: null },
+              chat_config: boot.chat_config || null,
               exams: boot.exams || [],
               lessons: boot.lessons || [],
               vault_videos: boot.vault_videos || [],

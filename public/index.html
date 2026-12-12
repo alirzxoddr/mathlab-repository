@@ -12,8 +12,10 @@
   <link rel="icon" type="image/png" href="/icons/icon-192.png" />
   <link rel="preload" href="/styles.css" as="style" />
   <link rel="preload" href="/app.js" as="script" />
+  <link rel="preload" href="/chat.js" as="script" />
   <link rel="stylesheet" href="/styles.css" />
   <script defer src="/app.js"></script>
+  <script defer src="/chat.js"></script>
 </head>
 <body>
   <!-- Lightweight Inline SVG Icon Sprite -->
@@ -523,6 +525,7 @@
               <button data-admin-sec="overview">فضای ذخیره و ویدیوها</button>
               <button data-admin-sec="codes">کدهای اشتراک</button>
               <button data-admin-sec="content">آزمون و تدریس</button>
+              <button data-admin-sec="chat">چت زنده <span id="adminChatUnreadBadge" class="badge bad hidden" style="padding:1px 6px;font-size:0.68rem;">0</span></button>
               <button data-admin-sec="reports">کارنامه‌ها و امنیت</button>
             </div>
 
@@ -836,6 +839,69 @@
               </div>
             </div>
 
+            <!-- ADMIN SEC 5: LIVE SUPPORT CHAT INBOX & SETTINGS (v8.5) -->
+            <div id="admin-sec-chat" class="hidden">
+              <div class="card">
+                <div class="card-row">
+                  <div>
+                    <h3 class="card-title">صندوق گفتگوی زنده سایت (متصل دوطرفه به ربات تلگرام)</h3>
+                    <p class="card-sub">پیام دانش‌آموزان هم اینجا و هم در تلگرام شما می‌آید؛ چه از همین صفحه پاسخ دهید و چه در تلگرام روی پیامشان Reply بزنید، پاسخ ظرف ۲ ثانیه در چت سایت ظاهر می‌شود.</p>
+                  </div>
+                  <button class="btn secondary sm" data-action="refresh-admin-chats">بروزرسانی گفتگوها</button>
+                </div>
+
+                <div class="admin-chat-grid mt-12">
+                  <div id="adminChatSessionsList" class="admin-chat-list">
+                    <div class="card-sub" style="padding:16px;">در حال بارگذاری گفتگوها...</div>
+                  </div>
+                  <div class="admin-chat-pane">
+                    <div id="adminChatHeaderBar" class="card-row" style="padding:11px 14px;border-bottom:1px solid var(--border);background:var(--surface);">
+                      <strong id="adminChatActiveTitle">یک گفتگو را از لیست انتخاب کنید</strong>
+                      <div id="adminChatActiveActions" class="btn-group"></div>
+                    </div>
+                    <div id="adminChatThread" class="admin-chat-thread">
+                      <p class="card-sub" style="text-align:center;margin:auto;">برای مشاهده تاریخچه و ارسال پاسخ فوری، روی یکی از گفتگوهای سمت راست کلیک کنید.</p>
+                    </div>
+                    <div class="admin-canned-bar">
+                      <button type="button" class="mlchat-chip" data-action="admin-chat-canned" data-text="سلام عزیز! در خدمتم، لطفاً کد سفارش یا شماره موبایلت رو بفرست تا همین الان چک کنم.">پاسخ سریع: درخواست کد سفارش</button>
+                      <button type="button" class="mlchat-chip" data-action="admin-chat-canned" data-text="دستگاه‌های کد اشتراک شما ریست شد! لطفاً یک‌بار صفحه رو رفرش کن و دوباره وارد شو.">ریست دستگاه انجام شد</button>
+                      <button type="button" class="mlchat-chip" data-action="admin-chat-canned" data-text="پرداخت شما تایید شد و دوره در بخش «پنل کاربری من ← دوره‌های من» فعال گردید.">تایید پرداخت و فعال‌سازی</button>
+                    </div>
+                    <form id="adminChatReplyForm" class="mlchat-composer">
+                      <input id="adminChatReplyInput" type="text" placeholder="پاسخ خود را بنویسید و Enter بزنید..." disabled />
+                      <button id="adminChatReplyBtn" type="submit" class="btn sm" disabled>ارسال پاسخ</button>
+                    </form>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3 class="card-title">تنظیمات ظاهری و دکمه‌های منوی ویجت چت سایت</h3>
+                <div id="adminChatSettingsMsg" class="mt-12"></div>
+                <div class="grid-2 mt-12">
+                  <div>
+                    <label class="check-row"><input id="csChatEnabled" type="checkbox" checked /> نمایش آیکون چت شناور روی کل سایت</label>
+                    <label class="check-row"><input id="csChatOnline" type="checkbox" checked /> نمایش وضعیت «آنلاین» (نقطه سبز)</label>
+                  </div>
+                  <div>
+                    <label for="csChatTitle">عنوان هدر پنجره چت</label>
+                    <input id="csChatTitle" value="پشتیبانی مثلب" />
+                  </div>
+                  <div>
+                    <label for="csChatSubtitle">زیرعنوان هدر چت</label>
+                    <input id="csChatSubtitle" value="پاسخگوی آنی سوالات شما هستیم" />
+                  </div>
+                </div>
+                <label for="csChatWelcome">متن خوش‌آمدگویی ربات هوشمند در منوی اصلی</label>
+                <textarea id="csChatWelcome" rows="2"></textarea>
+                <label for="csChatOfflineNote">متن پیام هنگام آفلاین بودن پشتیبان</label>
+                <textarea id="csChatOfflineNote" rows="2"></textarea>
+                <label for="csChatFaqsJson">دکمه‌های اطلاعیه / سوالات متداول اختصاصی (فرمت JSON)</label>
+                <textarea id="csChatFaqsJson" rows="5" dir="ltr"></textarea>
+                <button class="btn" data-action="save-chat-settings">ذخیره تنظیمات چت سایت</button>
+              </div>
+            </div>
+
             <!-- ADMIN SEC 4: SUBMISSIONS & SECURITY -->
             <div id="admin-sec-reports" class="hidden">
               <div class="card">
@@ -906,5 +972,70 @@
       </button>
     </div>
   </nav>
+
+  <!-- ==================== v8.5 MATHLAB LIVECHAT PRO WIDGET ==================== -->
+  <div id="mlChatFabWrap" class="mlchat-fab-wrap" aria-label="پشتیبانی آنلاین مثلب">
+    <div id="mlChatGreet" class="mlchat-greet-bubble hidden" data-chat-action="open-chat">
+      <span>سوالی درباره دوره‌ها یا آزمون‌ها داری؟ بپرس 👋</span>
+      <button type="button" class="mlchat-greet-close" data-chat-action="dismiss-greet" aria-label="بستن">×</button>
+    </div>
+    <button id="mlChatFab" type="button" class="mlchat-fab" data-chat-action="toggle-chat" aria-label="باز کردن چت پشتیبانی">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 3C6.8 3 2.6 6.7 2.6 11.3c0 2.3 1.1 4.4 2.9 5.9-.2 1.4-.9 2.7-1.6 3.5-.2.2 0 .5.3.5 1.8-.1 3.7-.7 5-1.5.9.2 1.8.3 2.8.3 5.2 0 9.4-3.7 9.4-8.3S17.2 3 12 3z" fill="#ffffff"/>
+        <circle cx="8.5" cy="11.4" r="1.3" fill="#0b1642"/>
+        <circle cx="12" cy="11.4" r="1.3" fill="#0b1642"/>
+        <circle cx="15.5" cy="11.4" r="1.3" fill="#0b1642"/>
+      </svg>
+      <span id="mlChatFabDot" class="mlchat-fab-dot"></span>
+      <span id="mlChatUnreadBadge" class="mlchat-unread-badge hidden">0</span>
+    </button>
+  </div>
+
+  <section id="mlChatWindow" class="mlchat-window hidden" role="dialog" aria-label="پشتیبانی هوشمند مثلب">
+    <header class="mlchat-header">
+      <div class="mlchat-head-right">
+        <div class="mlchat-avatars">
+          <img class="mlchat-avatar-main" src="/icons/icon-192.png" alt="MATHLAB" />
+          <span class="mlchat-avatar-sub">م</span>
+          <span id="mlChatHeadDot" class="mlchat-head-dot"></span>
+        </div>
+        <div class="mlchat-head-text">
+          <h3 id="mlChatHeadTitle" class="mlchat-head-title">پشتیبانی مثلب</h3>
+          <div id="mlChatHeadSub" class="mlchat-head-sub">پاسخگوی آنی سوالات شما هستیم</div>
+        </div>
+      </div>
+      <div class="mlchat-head-actions">
+        <button type="button" class="mlchat-hbtn" data-chat-action="show-menu" title="منوی اصلی">
+          <svg class="ic ic-sm"><use href="#i-home"/></svg>
+        </button>
+        <button id="mlChatMuteBtn" type="button" class="mlchat-hbtn" data-chat-action="toggle-mute" title="بی‌صدا کردن اعلان">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
+        </button>
+        <button type="button" class="mlchat-hbtn" data-chat-action="close-chat" aria-label="بستن چت">
+          <svg class="ic ic-sm"><use href="#i-close"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="mlChatBody" class="mlchat-body"></div>
+
+    <div class="mlchat-chips">
+      <button type="button" class="mlchat-chip" data-chat-action="show-menu">🏠 منوی اصلی</button>
+      <button type="button" class="mlchat-chip" data-chat-action="menu-courses">📚 دوره‌ها</button>
+      <button type="button" class="mlchat-chip" data-chat-action="menu-calc">🧮 محاسبه درصد</button>
+      <button type="button" class="mlchat-chip" data-chat-action="menu-live">💬 گفتگوی آنلاین</button>
+    </div>
+
+    <form id="mlChatComposer" class="mlchat-composer hidden">
+      <input id="mlChatFileInput" type="file" accept="image/*" class="hidden" />
+      <button type="button" class="mlchat-attach-btn" data-chat-action="pick-attach" title="ارسال تصویر">
+        <svg class="ic ic-sm"><use href="#i-upload"/></svg>
+      </button>
+      <input id="mlChatInput" type="text" placeholder="پیام خود را بنویسید..." autocomplete="off" />
+      <button type="submit" class="mlchat-send-btn" aria-label="ارسال پیام">
+        <svg class="ic ic-sm"><use href="#i-send"/></svg>
+      </button>
+    </form>
+  </section>
 </body>
 </html>

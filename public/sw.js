@@ -1,5 +1,5 @@
-const CACHE_NAME = 'mathlab-ent-v8.4.1-tg-fortress';
-const CORE = ['/', '/styles.css', '/app.js', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE_NAME = 'mathlab-ent-v8.5-livechat-pro';
+const CORE = ['/', '/styles.css', '/app.js', '/chat.js', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(CORE)));
