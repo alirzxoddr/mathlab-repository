@@ -374,7 +374,7 @@
               <span class="badge">${esc(primaryTopic)}</span>
               <span class="badge ok">نمره منفی استاندارد</span>
             </div>
-            <h3 class="exam-card-title">${esc(ex.title)}</h3>
+            <h3 class="exam-card-title"><a href="/exam/${encodeURIComponent(ex.id)}" style="color:inherit;text-decoration:none;">${esc(ex.title)}</a></h3>
             <p class="exam-card-desc">${esc(ex.subtitle || "آزمون استاندارد با کارنامه تحلیلی و درصد مبحثی")}</p>
             <div class="exam-meta-strip">
               <span class="exam-meta-item tnum">
@@ -1835,7 +1835,7 @@
               </div>
             </div>
             <div class="course-body">
-              <h3>${esc(c.title)}</h3>
+              <h3><a href="/course/${encodeURIComponent(c.id)}" style="color:inherit;text-decoration:none;">${esc(c.title)}</a></h3>
               <p>${esc(c.description || "آموزش مفهومی و حل تست‌های برگزیده کنکور ریاضی مثلب")}</p>
               <div class="price-row">
                 ${priceHtml}
@@ -3400,6 +3400,20 @@
         if (boot.payment_config) paymentConfig = boot.payment_config;
         if (boot.chat_config) chatConfigCache = boot.chat_config;
         window.dispatchEvent(new CustomEvent('mathlab:bootstrap-ready'));
+        try {
+          const sp = new URLSearchParams(window.location.search);
+          const deepCourse = sp.get("course");
+          const deepExam = sp.get("exam");
+          if (deepCourse) {
+            showTab("home");
+            openCheckoutModal(deepCourse);
+            history.replaceState(null, "", "/");
+          } else if (deepExam) {
+            showTab("exams");
+            startExam(deepExam);
+            history.replaceState(null, "", "/");
+          }
+        } catch {}
         renderCoursesStorefront(boot.courses || []);
         renderExamsList(boot.exams);
         vaultVideosCache = boot.vault_videos || [];
