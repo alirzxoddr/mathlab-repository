@@ -18,17 +18,9 @@
       "migrations_dir": "migrations"
     }
   ],
-  "vars": {
-    "ADMIN_USERNAME": "admin",
-    "MONTHLY_UPLOAD_QUOTA_GB": "100"
-  }
-}
-{
-  // ...
-  "vars": {
+"vars": {
     "ADMIN_USERNAME": "admin",
     "MONTHLY_UPLOAD_QUOTA_GB": "100",
     "TG_CHANNEL_ID": "-1005924650852"
-  },
-  // ...
+  }
 }
