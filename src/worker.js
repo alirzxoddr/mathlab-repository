@@ -398,7 +398,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v5-vault",
+          engine: "mathlab-enterprise-v5.1-instant",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -664,6 +664,68 @@ export default {
         );
       }
 
+      // ==================== INSTANT BOOTSTRAP BUNDLE (1 EDGE-CACHED CALL) ====================
+      if (pathname === "/api/bootstrap" && method === "GET") {
+        const cache = caches.default;
+        const cacheKey = new Request(`${url.origin}/api/bootstrap`, { method: "GET" });
+        const cached = await cache.match(cacheKey);
+        if (cached) {
+          const cloned = new Response(cached.body, cached);
+          Object.entries({ ...API_SECURITY_HEADERS, ...cors }).forEach(([k, v]) =>
+            cloned.headers.set(k, v)
+          );
+          cloned.headers.set("X-Edge-Cache", "HIT");
+          cloned.headers.set("X-Request-Id", requestId);
+          return cloned;
+        }
+
+        const [exRes, lsRes, vvRes] = await db.batch([
+          db.prepare("SELECT * FROM exams ORDER BY created_at DESC LIMIT 100"),
+          db.prepare("SELECT * FROM lessons ORDER BY created_at DESC LIMIT 200"),
+          db.prepare(
+            `SELECT id, title, topic, description, provider, encryption_mode, total_size_bytes,
+                    duration_seconds, access_tier, created_at
+             FROM video_vault WHERE status = 'ready' ORDER BY created_at DESC LIMIT 200`
+          ),
+        ]);
+
+        const exams = (exRes.results || []).map((r) => mapExamRow(r, true));
+        const lessons = (lsRes.results || []).map(mapLessonRow);
+        const vaultVideos = (vvRes.results || []).map((v) => ({
+          id: v.id,
+          title: v.title,
+          topic: v.topic,
+          description: v.description,
+          provider: v.provider,
+          encryption_mode: v.encryption_mode,
+          size_mb: Math.round((Number(v.total_size_bytes || 0) / (1024 * 1024)) * 10) / 10,
+          duration_seconds: Math.round(Number(v.duration_seconds || 0)),
+          access_tier: v.access_tier,
+          is_locked: v.access_tier !== "free",
+          can_play: v.access_tier === "free",
+          created_at: v.created_at,
+        }));
+
+        const res = withBookmark(
+          reply(
+            {
+              exams,
+              lessons,
+              vault_videos: vaultVideos,
+              turnstile_enabled: Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY),
+              turnstile_site_key: (env.TURNSTILE_SITE_KEY || "").trim() || null,
+            },
+            200,
+            {
+              "Cache-Control": "public, max-age=15, s-maxage=60, stale-while-revalidate=600",
+              "X-Edge-Cache": "MISS",
+            }
+          )
+        );
+        ctx.waitUntil(cache.put(cacheKey, res.clone()));
+        return res;
+      }
+
       // ==================== EXAMS (EDGE-CACHED READS) ====================
       if (pathname === "/api/exams" && method === "GET") {
         const cache = caches.default;
@@ -735,7 +797,7 @@ export default {
 
         ctx.waitUntil(
           Promise.all([
-            purgeEdgeCache(url.origin, ["/api/exams"]),
+            purgeEdgeCache(url.origin, ["/api/exams", "/api/bootstrap"]),
             recordAudit(db, {
               requestId,
               actor: owner.sub,
@@ -759,7 +821,7 @@ export default {
         await db.prepare("DELETE FROM exams WHERE id = ?").bind(examId).run();
         ctx.waitUntil(
           Promise.all([
-            purgeEdgeCache(url.origin, ["/api/exams"]),
+            purgeEdgeCache(url.origin, ["/api/exams", "/api/bootstrap"]),
             recordAudit(db, {
               requestId,
               actor: owner.sub,
@@ -1012,7 +1074,7 @@ export default {
 
         ctx.waitUntil(
           Promise.all([
-            purgeEdgeCache(url.origin, ["/api/lessons"]),
+            purgeEdgeCache(url.origin, ["/api/lessons", "/api/bootstrap"]),
             recordAudit(db, {
               requestId,
               actor: owner.sub,
@@ -1036,7 +1098,7 @@ export default {
         await db.prepare("DELETE FROM lessons WHERE id = ?").bind(id).run();
         ctx.waitUntil(
           Promise.all([
-            purgeEdgeCache(url.origin, ["/api/lessons"]),
+            purgeEdgeCache(url.origin, ["/api/lessons", "/api/bootstrap"]),
             recordAudit(db, {
               requestId,
               actor: owner.sub,
@@ -1878,6 +1940,7 @@ export default {
           })
         );
 
+        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
         return withBookmark(reply({ finalized: true, video_id: videoId, status: "ready" }));
       }
 
@@ -1887,6 +1950,7 @@ export default {
         if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
         const vid = decodeURIComponent(vaultDeleteMatch[1]);
         await db.prepare("DELETE FROM video_vault WHERE id = ?").bind(vid).run();
+        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
         return withBookmark(reply({ deleted: vid }));
       }
 
@@ -2080,7 +2144,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v5-vault",
+            engine: "mathlab-enterprise-v5.1-instant",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),

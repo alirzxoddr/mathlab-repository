@@ -9,12 +9,9 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
-  <link href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css" rel="stylesheet" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <link rel="preload" href="/styles.css" as="style" />
+  <link rel="preload" href="/app.js" as="script" />
   <link rel="stylesheet" href="/styles.css" />
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -23,12 +20,12 @@
       <img src="/icons/icon-192.png" alt="MATHLAB" />
       <div>
         <h1>MATHLAB | مثلب</h1>
-        <small>معماری ابری Enterprise Edge — نسخه v5 (گاوصندوق ویدیویی رمزنگاری‌شده AES-128)</small>
+        <small>آزمایشگاه ریاضی کنکور — نسخه فوق‌سریع v5.1</small>
       </div>
     </div>
     <div class="header-badges">
       <span id="pendingQueueBadge" class="badge warn hidden"></span>
-      <span id="cloudBadge" class="badge">در حال اتصال...</span>
+      <span id="cloudBadge" class="badge warn hidden">آفلاین</span>
     </div>
   </header>
 

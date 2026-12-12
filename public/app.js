@@ -12,6 +12,137 @@
   const API = window.location.origin;
   const DRAFT_KEY = "mathlab_active_exam_draft_v4";
   const QUEUE_KEY = "mathlab_pending_submissions_v4";
+  const BOOT_CACHE_KEY = "mathlab_bootstrap_cache_v51";
+  let katexReadyPromise = null;
+  let hlsReadyPromise = null;
+
+  function loadStylesheetAsync(href, id) {
+    if (document.getElementById(id)) return;
+    const link = document.createElement("link");
+    link.id = id;
+    link.rel = "stylesheet";
+    link.href = href;
+    document.head.appendChild(link);
+  }
+
+  function loadScriptAsync(src, id) {
+    return new Promise((resolve, reject) => {
+      if (document.getElementById(id)) return resolve();
+      const s = document.createElement("script");
+      s.id = id;
+      s.src = src;
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error("Failed to load " + src));
+      document.head.appendChild(s);
+    });
+  }
+
+  function ensureKatexLoaded() {
+    if (window.renderMathInElement) return Promise.resolve();
+    if (!katexReadyPromise) {
+      loadStylesheetAsync("https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css", "katex-css");
+      katexReadyPromise = loadScriptAsync(
+        "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js",
+        "katex-js"
+      ).then(() =>
+        loadScriptAsync(
+          "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js",
+          "katex-auto-js"
+        )
+      );
+    }
+    return katexReadyPromise;
+  }
+
+  function ensureHlsLoaded() {
+    if (window.Hls) return Promise.resolve();
+    if (!hlsReadyPromise) {
+      hlsReadyPromise = loadScriptAsync(
+        "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js",
+        "hls-js"
+      );
+    }
+    return hlsReadyPromise;
+  }
+
+  function renderExamsList(list) {
+    const box = $("examsGrid");
+    examsCache = list || [];
+    if (!examsCache.length) {
+      box.innerHTML = '<div class="card">هنوز آزمونی منتشر نشده است.</div>';
+      return;
+    }
+    box.innerHTML = examsCache
+      .map(
+        (ex) => `
+        <div class="card">
+          <span class="badge">${Number(ex.duration_minutes)} دقیقه • ${ex.questions.length} سوال</span>
+          <h3 class="mt-12">${esc(ex.title)}</h3>
+          <p class="card-sub">${esc(ex.subtitle)}</p>
+          <button class="btn full" data-action="start-exam" data-id="${esc(ex.id)}">شروع آزمون</button>
+        </div>`
+      )
+      .join("");
+  }
+
+  function renderLessonsList(lessons) {
+    const box = $("lessonsGrid");
+    const items = lessons || [];
+    if (!items.length) {
+      box.innerHTML = '<div class="card">هنوز تدریسی منتشر نشده است.</div>';
+      return;
+    }
+    box.innerHTML = items
+      .map(
+        (l) => `
+        <div class="card">
+          <span class="badge">#${esc(l.topic)}</span>
+          <h3 class="mt-12">${esc(l.title)}</h3>
+          <p class="card-sub">${esc(l.description)}</p>
+          ${renderVideoEmbed(l.video_url)}
+          <div class="btn-group">
+            <a class="btn" href="${esc(safeHref(l.video_url))}" target="_blank" rel="noopener noreferrer">▶️ باز کردن ویدیو</a>
+            ${
+              l.pdf_url
+                ? `<a class="btn secondary" href="${esc(safeHref(l.pdf_url))}" target="_blank" rel="noopener noreferrer">📄 دانلود جزوه PDF</a>`
+                : ""
+            }
+          </div>
+        </div>`
+      )
+      .join("");
+  }
+
+  function renderVaultVideosList(vids) {
+    const box = $("vaultVideosGrid");
+    if (!box) return;
+    const list = vids || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="card">هنوز ویدیوی قفل‌داری در گاوصندوق منتشر نشده است.</div>';
+      return;
+    }
+    box.innerHTML = list
+      .map((v) => {
+        const mins = v.duration_seconds ? `${Math.max(1, Math.round(v.duration_seconds / 60))} دقیقه` : "";
+        return `
+          <div class="card">
+            <div class="card-row">
+              <span class="badge">#${esc(v.topic)}</span>
+              <span class="badge ${v.is_locked ? (v.can_play ? "ok" : "warn") : "ok"}">
+                ${v.is_locked ? (v.can_play ? "🔓 قفل باز (AES-128)" : "🔒 قفل‌دار") : "رایگان (AES-128)"}
+              </span>
+            </div>
+            <h3 class="mt-12">${esc(v.title)}</h3>
+            <p class="card-sub">${esc(v.description || "")} ${mins ? `• ${mins}` : ""} • ${Number(v.size_mb)} MB</p>
+            <button class="btn full ${v.can_play ? "" : "secondary"}" data-action="play-vault" data-id="${esc(v.id)}">
+              ${v.can_play ? "▶️ پخش امن رمزگشایی‌شده" : "🔐 نیاز به کد اشتراک"}
+            </button>
+          </div>`;
+      })
+      .join("");
+  }
+
 
   let d1Bookmark = "";
   let turnstileSiteKey = null;
@@ -44,14 +175,18 @@
   }
 
   function renderMath(el) {
-    if (window.renderMathInElement) {
-      window.renderMathInElement(el || document.body, {
-        delimiters: [
-          { left: "$$", right: "$$", display: true },
-          { left: "$", right: "$", display: false },
-        ],
-      });
-    }
+    const run = () => {
+      if (window.renderMathInElement) {
+        window.renderMathInElement(el || document.body, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "$", right: "$", display: false },
+          ],
+        });
+      }
+    };
+    if (window.renderMathInElement) return run();
+    ensureKatexLoaded().then(run).catch(() => {});
   }
 
   async function apiFetch(path, opts = {}) {
@@ -1051,6 +1186,9 @@
       startMovingWatermark(sess.watermark);
       card.scrollIntoView({ behavior: "smooth", block: "start" });
 
+      if (!vEl.canPlayType("application/vnd.apple.mpegurl")) {
+        await ensureHlsLoaded().catch(() => {});
+      }
       if (window.Hls && window.Hls.isSupported()) {
         const hls = new window.Hls({
           enableWorker: true,
@@ -1233,9 +1371,32 @@
     }
   });
 
-  window.addEventListener("online", () => flushPendingQueue());
+  function updateOfflineIndicator() {
+    const b = $("cloudBadge");
+    if (!b) return;
+    if (navigator.onLine) {
+      b.classList.add("hidden");
+    } else {
+      b.textContent = "حالت آفلاین";
+      b.classList.remove("hidden");
+    }
+  }
 
-  window.addEventListener("DOMContentLoaded", async () => {
+  window.addEventListener("online", () => {
+    updateOfflineIndicator();
+    flushPendingQueue();
+  });
+  window.addEventListener("offline", updateOfflineIndicator);
+
+  // Hidden owner shortcuts: Ctrl+Shift+A (Desktop) + 5 rapid taps on brand logo (Mobile)
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      showTab("admin");
+    }
+  });
+
+  window.addEventListener("DOMContentLoaded", () => {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
@@ -1244,49 +1405,77 @@
     $("studentName").addEventListener("input", saveDraft);
     $("eQuestions").addEventListener("input", previewExamJson);
 
+    let logoTaps = 0;
+    let logoTimer = null;
+    const brandEl = document.querySelector(".brand");
+    if (brandEl) {
+      brandEl.addEventListener("click", () => {
+        logoTaps++;
+        clearTimeout(logoTimer);
+        if (logoTaps >= 5) {
+          logoTaps = 0;
+          showTab("admin");
+        } else {
+          logoTimer = setTimeout(() => { logoTaps = 0; }, 1500);
+        }
+      });
+    }
+
+    updateOfflineIndicator();
     setPendingQueue(getPendingQueue());
-    try {
-      const t0 = performance.now();
-      const h = await apiFetch("/health");
-      const ms = Math.round(performance.now() - t0);
-      const b = $("cloudBadge");
-      b.classList.add("ok");
-      b.textContent = `🛡️ امن • آنلاین (${ms}ms)`;
-      if (h.turnstile_enabled && h.turnstile_site_key) {
-        turnstileSiteKey = h.turnstile_site_key;
-        loadTurnstileScript(turnstileSiteKey);
-      }
-    } catch {
-      $("cloudBadge").textContent = "حالت آفلاین";
-    }
-
-    await loadExams();
-    loadLessons();
-    flushPendingQueue();
-    // میانبر مخفی ورود به پنل مدرس: Ctrl + Shift + A (دسکتاپ)
-document.addEventListener("keydown", (e) => {
-  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
-    e.preventDefault();
-    showTab("admin");
-  }
-});
-
-// میانبر مخفی موبایل: ۵ بار لمس سریع روی لوگوی MATHLAB
-let logoTaps = 0;
-let logoTimer = null;
-const brandEl = document.querySelector(".brand");
-if (brandEl) {
-  brandEl.addEventListener("click", () => {
-    logoTaps++;
-    clearTimeout(logoTimer);
-    if (logoTaps >= 5) {
-      logoTaps = 0;
-      showTab("admin");
-    } else {
-      logoTimer = setTimeout(() => { logoTaps = 0; }, 1500);
-    }
-  });
-}
     if (window.location.hash === "#admin") showTab("admin");
+
+    // 1) 0ms INSTANT HYDRATE from localStorage cache (zero waiting screen!)
+    try {
+      const cached = JSON.parse(localStorage.getItem(BOOT_CACHE_KEY) || "null");
+      if (cached) {
+        renderExamsList(cached.exams);
+        renderLessonsList(cached.lessons);
+        renderVaultVideosList(cached.vault_videos);
+      }
+    } catch {}
+
+    // 2) Load Persian font asynchronously AFTER first paint (never blocks rendering!)
+    loadStylesheetAsync(
+      "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css",
+      "vazirmatn-css"
+    );
+
+    // 3) Single parallel Edge-cached /api/bootstrap + silent student session check
+    apiFetch("/api/bootstrap")
+      .then((boot) => {
+        renderExamsList(boot.exams);
+        renderLessonsList(boot.lessons);
+        renderVaultVideosList(boot.vault_videos);
+        if (boot.turnstile_enabled && boot.turnstile_site_key) {
+          turnstileSiteKey = boot.turnstile_site_key;
+          loadTurnstileScript(turnstileSiteKey);
+        }
+        try {
+          localStorage.setItem(
+            BOOT_CACHE_KEY,
+            JSON.stringify({
+              exams: boot.exams || [],
+              lessons: boot.lessons || [],
+              vault_videos: boot.vault_videos || [],
+            })
+          );
+        } catch {}
+      })
+      .catch(() => {
+        if (!examsCache.length) loadExams();
+      });
+
+    // Check student license cookie silently in parallel; if unlocked, refresh personalized vault play flags
+    apiFetch("/api/student/me")
+      .then((st) => {
+        if (st && st.unlocked) {
+          refreshStudentSession();
+          loadVaultVideos();
+        }
+      })
+      .catch(() => {});
+
+    flushPendingQueue();
   });
 })();
