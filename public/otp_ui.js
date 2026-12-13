@@ -8,8 +8,8 @@
  * Zero manual edits to app.js or payments.js required!
  */
 (function () {
-  if (window.__mlOtpUiVersion === '8.6.0') return;
-  window.__mlOtpUiVersion = '8.6.0';
+  if (window.__mlOtpUiVersion === '9.0.0') return;
+  window.__mlOtpUiVersion = '9.0.0';
   window.__mlOtpUiLoaded = true;
 
   const STYLE_CSS = `
@@ -399,6 +399,7 @@
     authenticated: false,
     user: null,
     enrollments: [],
+    walletBalance: 0,
     lastFetchAt: 0,
     fetching: false,
     pollTimer: null,
@@ -423,10 +424,14 @@
 
     mpState.fetching = true;
     try {
-      const [cRes, mRes] = await Promise.all([
+      const [cRes, mRes, wRes] = await Promise.all([
         fetch('/api/courses', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => null),
         fetch('/api/account/me', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => null),
+        fetch('/api/growth/referral/me', { credentials: 'same-origin' }).then((r) => r.ok ? r.json() : null).catch(() => null),
       ]);
+      if (wRes && wRes.wallet) {
+        mpState.walletBalance = Number(wRes.wallet.balance_toman || 0);
+      }
       if (cRes && Array.isArray(cRes.courses)) {
         mpState.courses = cRes.courses;
         mpState.paymentConfig = cRes.payment_config || mpState.paymentConfig;
@@ -484,6 +489,10 @@
             <span style="font-size:13px;font-weight:700;color:#1e40af;">مبلغ قابل پرداخت:</span>
             <span style="font-size:17px;font-weight:900;color:#1d4ed8;" id="mlMpTotalPrice">۰ تومان</span>
           </div>
+          <label id="mlMpWalletRow" style="display:none;align-items:center;gap:8px;padding:9px 11px;border-radius:10px;background:#ecfdf5;border:1px solid #a7f3d0;margin-bottom:10px;font-size:12.5px;font-weight:700;color:#065f46;cursor:pointer;">
+            <input type="checkbox" id="mlMpUseWallet" />
+            <span id="mlMpWalletText">استفاده از موجودی کیف پول</span>
+          </label>
 
           <label class="ml-otp-label">انتخاب روش پرداخت</label>
           <div class="ml-mp-gw-list" id="mlMpGwList"></div>
@@ -544,6 +553,9 @@
     const receiptNoteInput = backdrop.querySelector('#mlMpReceiptNote');
     const receiptFileInput = backdrop.querySelector('#mlMpReceiptFile');
     const payBtn = backdrop.querySelector('#mlMpPayBtn');
+    const walletRow = backdrop.querySelector('#mlMpWalletRow');
+    const useWalletChk = backdrop.querySelector('#mlMpUseWallet');
+    const walletText = backdrop.querySelector('#mlMpWalletText');
     const msgBox = backdrop.querySelector('#mlMpMsg');
 
     function setMsg(text, isErr) {
@@ -561,7 +573,14 @@
       const isPaid = Boolean(currentCourse.is_paid && currentCourse.effective_price_toman > 0);
       qtyValEl.textContent = String(currentQty);
       metaLine.textContent = `اعتبار هر کد: ${currentCourse.valid_days || 180} روز • حداکثر ${currentCourse.max_devices || 2} دستگاه`;
-      totalPriceEl.textContent = isPaid ? fmtToman(currentCourse.effective_price_toman * currentQty) : 'رایگان';
+      const rawTotal = isPaid ? currentCourse.effective_price_toman * currentQty : 0;
+      const canUseWallet = isPaid && mpState.walletBalance > 0;
+      if (walletRow) {
+        walletRow.style.display = canUseWallet ? 'flex' : 'none';
+        if (walletText) walletText.textContent = `استفاده از کیف پول (موجودی: ${fmtToman(mpState.walletBalance)})`;
+      }
+      const afterWallet = canUseWallet && useWalletChk?.checked ? Math.max(0, rawTotal - mpState.walletBalance) : rawTotal;
+      totalPriceEl.textContent = isPaid ? (afterWallet === 0 ? '۰ تومان (پرداخت کامل با کیف پول)' : fmtToman(afterWallet)) : 'رایگان';
 
       const gws = mpState.paymentConfig?.gateways || [];
       gwListEl.innerHTML = '';
@@ -746,6 +765,7 @@
     backdrop.querySelector('#mlMpQtyPlus').addEventListener('click', () => {
       if (currentQty < 5) { currentQty += 1; renderPricingAndGateways(); }
     });
+    if (useWalletChk) useWalletChk.addEventListener('change', () => renderPricingAndGateways());
 
     payBtn.addEventListener('click', async () => {
       if (!currentCourse) return;
@@ -794,6 +814,7 @@
             gateway: selectedGw,
             quantity: currentQty,
             force_new: true,
+            use_wallet: Boolean(useWalletChk && useWalletChk.checked),
             receipt_note: receiptNoteInput.value.trim(),
             receipt_url: receiptUrl,
           }),
@@ -830,8 +851,10 @@
           return;
         }
 
-        if (data.mode === 'free' && data.access_code) {
-          showIssuedCodes([data.access_code], 'کد اشتراک شما فعال شد:');
+        if (data.mode === 'free' && (data.issued_codes || data.access_code)) {
+          const list = Array.isArray(data.issued_codes) ? data.issued_codes : String(data.access_code).split(/\s*,\s*/).filter(Boolean);
+          showIssuedCodes(list, data.wallet_paid ? 'پرداخت کامل از کیف پول انجام شد و کدهای اشتراک شما صادر گردید:' : 'کد اشتراک شما فعال شد:');
+          refreshCatalogAndMe(true);
         }
       } catch {
         setMsg('ارتباط با سرور برقرار نشد.', true);
@@ -1087,6 +1110,15 @@
       scheduleScan();
     });
     document.addEventListener('click', () => setTimeout(scheduleScan, 100), true);
+
+    // Auto-load MATHLAB v9.0 Super Growth Suite (no extra <script> tag needed in index.html!)
+    if (!window.__mlGrowthSuiteLoaded && !document.getElementById('mlGrowthSuiteScript')) {
+      const s = document.createElement('script');
+      s.id = 'mlGrowthSuiteScript';
+      s.src = '/growth_suite_ui.js?v=9';
+      s.defer = true;
+      document.body.appendChild(s);
+    }
   }
 
   if (document.readyState === 'loading') {
