@@ -122,6 +122,10 @@ import {
   recordReferralOnRegister,
   runWeeklyTelegramReports,
 } from "./growth_engine.js";
+import {
+  ensureV100Schema,
+  handleSignatureApi,
+} from "./signature_engine.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -361,6 +365,7 @@ async function ensureSchema(env) {
     }
     await ensureV85Schema(env.DB);
     await ensureV90Schema(env.DB);
+    await ensureV100Schema(env.DB);
     schemaReady = true;
   } catch (err) {
     console.error("Schema bootstrap error:", err);
@@ -572,7 +577,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v9.0-super-suite",
+          engine: "mathlab-enterprise-v10.0-signature-suite",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -604,6 +609,7 @@ export default {
       pathname.startsWith("/api/account") ||
       pathname.startsWith("/api/telegram") ||
       pathname.startsWith("/api/growth") ||
+      pathname.startsWith("/api/sig") ||
       pathname.startsWith("/api/payments") ||
       pathname.startsWith("/api/storage") ||
       pathname.startsWith("/api/vault") ||
@@ -3015,6 +3021,19 @@ export default {
         }
       }
 
+      // ==================== MATHLAB v10.0 SIGNATURE SUITE API ====================
+      if (pathname.startsWith("/api/sig/") || pathname.startsWith("/api/admin/sig/")) {
+        const sigOut = await handleSignatureApi(request, env, db, {
+          pathname,
+          method,
+          verifyUserSession,
+          verifyOwnerRequest,
+        });
+        if (sigOut) {
+          return withBookmark(reply(sigOut.body, sigOut.status));
+        }
+      }
+
       // Upload payment receipt image (<= 5 MB) for Card-to-Card orders via Telegram Vault
       if (pathname === "/api/account/upload-receipt" && method === "POST") {
         const user = await verifyUserSession(request, env, db);
@@ -4115,7 +4134,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v9.0-super-suite",
+            engine: "mathlab-enterprise-v10.0-signature-suite",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
