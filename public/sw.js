@@ -1,10 +1,11 @@
-const CACHE_NAME = 'mathlab-speed-v9';
+const CACHE_NAME = 'mathlab-speed-v10';
 const PRECACHE_URLS = [
   '/',
   '/styles.css',
   '/app.js',
   '/otp_ui.js',
   '/growth_suite_ui.js',
+  '/signature_suite_ui.js',
   '/manifest.json',
   '/icon-192.png'
 ];

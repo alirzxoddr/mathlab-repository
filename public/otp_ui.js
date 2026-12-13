@@ -8,8 +8,8 @@
  * Zero manual edits to app.js or payments.js required!
  */
 (function () {
-  if (window.__mlOtpUiVersion === '9.0.0') return;
-  window.__mlOtpUiVersion = '9.0.0';
+  if (window.__mlOtpUiVersion === '10.0.0') return;
+  window.__mlOtpUiVersion = '10.0.0';
   window.__mlOtpUiLoaded = true;
 
   const STYLE_CSS = `
@@ -1111,13 +1111,20 @@
     });
     document.addEventListener('click', () => setTimeout(scheduleScan, 100), true);
 
-    // Auto-load MATHLAB v9.0 Super Growth Suite (no extra <script> tag needed in index.html!)
+    // Auto-load MATHLAB v9.0 Growth Suite + v10.0 Signature Suite (no extra tags needed in index.html!)
     if (!window.__mlGrowthSuiteLoaded && !document.getElementById('mlGrowthSuiteScript')) {
       const s = document.createElement('script');
       s.id = 'mlGrowthSuiteScript';
-      s.src = '/growth_suite_ui.js?v=9';
+      s.src = '/growth_suite_ui.js?v=10';
       s.defer = true;
       document.body.appendChild(s);
+    }
+    if (!window.__mlSignatureSuiteLoaded && !document.getElementById('mlSignatureSuiteScript')) {
+      const s2 = document.createElement('script');
+      s2.id = 'mlSignatureSuiteScript';
+      s2.src = '/signature_suite_ui.js?v=10';
+      s2.defer = true;
+      document.body.appendChild(s2);
     }
   }
 
