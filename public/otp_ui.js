@@ -1,11 +1,10 @@
 /**
  * ============================================================================
- * MATHLAB v8.5 — Drop-in Zero-Cost Forgot Password UI Widget (RTL Persian)
+ * MATHLAB v8.5.1 — Drop-in Zero-Cost Forgot Password UI Widget (RTL Persian)
  * ============================================================================
- * Just add <script src="/otp_ui.js" defer></script> before </body> in index.html.
- * - Automatically adds a "رمز عبور را فراموش کرده‌ام" button to the login modal
- * - Exposes window.openMathlabForgotPassword() for custom buttons
- * - Supports Chrome WebOTP autocomplete="one-time-code" + Telegram 1-click button
+ * Upload to your static assets folder (next to index.html) and add:
+ *   <script src="/otp_ui.js" defer></script>
+ * right before </body> in index.html.
  */
 (function () {
   if (window.__mlOtpUiLoaded) return;
@@ -62,19 +61,24 @@
     .ml-otp-msg.ok { display: block; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
     .ml-otp-msg.err { display: block; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
     .ml-otp-inline-trigger {
-      display: block; width: 100%; margin-top: 10px; padding: 8px; border-radius: 10px;
-      border: 1px dashed #93c5fd; background: #eff6ff; color: #1d4ed8;
-      font-size: 13px; font-weight: 700; cursor: pointer; text-align: center;
+      display: block; width: 100%; margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+      border: 1.5px dashed #93c5fd; background: #eff6ff; color: #1d4ed8;
+      font-size: 13.5px; font-weight: 700; cursor: pointer; text-align: center;
+      font-family: inherit;
     }
+    .ml-otp-inline-trigger:hover { background: #dbeafe; }
   `;
 
   function injectStyles() {
+    if (document.getElementById('mlOtpStyles')) return;
     const style = document.createElement('style');
+    style.id = 'mlOtpStyles';
     style.textContent = STYLE_CSS;
     document.head.appendChild(style);
   }
 
   function buildModal() {
+    if (document.getElementById('mlOtpModalBackdrop')) return;
     const backdrop = document.createElement('div');
     backdrop.className = 'ml-otp-backdrop';
     backdrop.id = 'mlOtpModalBackdrop';
@@ -233,32 +237,52 @@
     });
   }
 
-  // Auto-inject "رمز عبور را فراموش کرده‌ام" inside existing login forms if not present
+  function createTriggerButton(container) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ml-otp-inline-trigger';
+    btn.textContent = '🔑 رمز عبور را فراموش کرده‌ام';
+    btn.addEventListener('click', () => {
+      const scope = container || document;
+      const phoneInput = scope.querySelector(
+        'input[type="tel"], input[name*="phone"], input[id*="phone"], input[placeholder*="09"], input[placeholder*="موبایل"]'
+      );
+      const val = phoneInput ? phoneInput.value.trim() : '';
+      window.openMathlabForgotPassword(/^09\d{9}$/.test(val) ? val : '');
+    });
+    return btn;
+  }
+
+  // Finds the student login submit button regardless of whether it's in a <form> or <div>
   function autoAttachTrigger() {
-    const candidates = Array.from(document.querySelectorAll('form, .auth-modal, #loginModal, #authModal'));
-    for (const el of candidates) {
-      if (el.dataset.mlOtpAttached) continue;
-      const hasPassword = el.querySelector('input[type="password"]');
-      const text = (el.textContent || '');
-      const looksLikeLogin = hasPassword && (/ورود/.test(text) || /login/i.test(el.id || el.className || ''));
-      if (!looksLikeLogin) continue;
+    const buttons = Array.from(document.querySelectorAll('button'));
+    for (const submitBtn of buttons) {
+      if (submitBtn.closest('#mlOtpModalBackdrop')) continue;
+      if (submitBtn.classList.contains('ml-otp-inline-trigger')) continue;
 
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'ml-otp-inline-trigger';
-      btn.textContent = '🔑 رمز عبور را فراموش کرده‌ام';
-      btn.addEventListener('click', () => {
-        const phoneInput = el.querySelector('input[type="tel"], input[name*="phone"], input[id*="phone"]');
-        window.openMathlabForgotPassword(phoneInput ? phoneInput.value.trim() : '');
-      });
+      const label = (submitBtn.textContent || '').replace(/\s+/g, ' ').trim();
+      const isStudentLoginBtn =
+        label.includes('ورود به پنل کاربری') ||
+        (label === 'ورود به حساب' && submitBtn.type === 'submit') ||
+        (label === 'ورود' && submitBtn.type === 'submit');
 
-      const submitBtn = el.querySelector('button[type="submit"], .btn-primary');
-      if (submitBtn && submitBtn.parentNode) {
-        submitBtn.parentNode.insertBefore(btn, submitBtn.nextSibling);
-      } else {
-        el.appendChild(btn);
-      }
-      el.dataset.mlOtpAttached = '1';
+      if (!isStudentLoginBtn) continue;
+
+      // Ensure it is inside a box that actually has a password field (skip header nav buttons!)
+      const box = submitBtn.closest('form, .card, .modal, section, div');
+      const container =
+        (box && box.querySelector('input[type="password"]') ? box : null) ||
+        (box && box.parentElement && box.parentElement.querySelector('input[type="password"]') ? box.parentElement : null);
+
+      if (!container) continue;
+
+      // Avoid duplicate button next to this submit button
+      const nextEl = submitBtn.nextElementSibling;
+      if (nextEl && nextEl.classList.contains('ml-otp-inline-trigger')) continue;
+      if (container.querySelector('.ml-otp-inline-trigger')) continue;
+
+      const trigger = createTriggerButton(container);
+      submitBtn.insertAdjacentElement('afterend', trigger);
     }
   }
 
@@ -266,7 +290,6 @@
     injectStyles();
     buildModal();
     autoAttachTrigger();
-    // Watch for dynamically rendered login modals
     const obs = new MutationObserver(() => autoAttachTrigger());
     obs.observe(document.body, { childList: true, subtree: true });
   }
