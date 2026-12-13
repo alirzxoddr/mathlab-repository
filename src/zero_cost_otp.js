@@ -210,46 +210,291 @@ export async function ensureV85Schema(db) {
       db.prepare(`ALTER TABLE student_enrollments_v85 RENAME TO student_enrollments`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_enroll_user ON student_enrollments (user_id, status)`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_enrollments_user_course ON student_enrollments (user_id, course_id)`),
-      db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollments_order_unique ON student_enrollments (order_id) WHERE order_id IS NOT NULL`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_enrollments_order ON student_enrollments (order_id)`),
       db.prepare(`PRAGMA defer_foreign_keys = OFF`),
     ]);
   }
 
+  await ensureMultiPurchaseTables(db);
   _v85SchemaReady = true;
 }
 
 // ============================================================================
-// 3. Multi-Purchase Course Helpers (For payments.js)
+// 3. Multi-Purchase & Burned-Code Renewal Engine (v8.6)
 // ============================================================================
 
-export async function insertMultiCourseEnrollment(db, {
-  id = crypto.randomUUID(),
-  userId,
-  courseId,
+/**
+ * Ensures extra v8.6 tables/columns for multi-quantity & atomic idempotent fulfillment.
+ */
+async function ensureMultiPurchaseTables(db) {
+  await db.batch([
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS order_fulfillments (
+        order_id TEXT PRIMARY KEY,
+        order_code TEXT NOT NULL DEFAULT '',
+        issued_codes_json TEXT NOT NULL DEFAULT '[]',
+        fulfilled_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )
+    `),
+    // Drop old single-row-per-order unique index if it existed from v8.5 so quantity > 1 works!
+    db.prepare(`DROP INDEX IF EXISTS idx_enrollments_order_unique`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_enrollments_order ON student_enrollments (order_id)`),
+    db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollments_order_code ON student_enrollments (order_id, access_code_id) WHERE order_id IS NOT NULL AND access_code_id IS NOT NULL`),
+  ]);
+
+  try {
+    await db.prepare(`ALTER TABLE payment_orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1`).run();
+  } catch {}
+}
+
+/**
+ * Grants 1..10 independent access codes & enrollments for a course.
+ * - Paid courses or forceNew=true: ALWAYS issues brand-new independent license(s),
+ *   even if the student already bought the course before or their old code burned/expired/revoked.
+ * - Free courses (forceNew=false): reuses an active, non-revoked, unexpired code;
+ *   if the old free code is revoked or expired ("سوخته"), issues a brand-new replacement code!
+ */
+export async function grantCourseMultiLicense(db, env, {
+  user,
+  course,
   orderId = null,
-  accessCodeId = null,
-  accessCodePlain = '',
-  expiresAt,
+  quantity = 1,
+  forceNew = false,
+  note = '',
+  generateAccessCodeFn,
+  hashAccessCodeFn,
 }) {
-  if (orderId) {
-    const existingForOrder = await db
-      .prepare(`SELECT id, access_code_id, access_code_plain, expires_at FROM student_enrollments WHERE order_id = ? LIMIT 1`)
-      .bind(orderId)
-      .first();
-    if (existingForOrder) return existingForOrder;
+  const activeDb = db || env.DB;
+  await ensureV85Schema(activeDb);
+
+  const isPaid = Boolean(Number(course?.is_paid || 0) === 1 && Number(course?.price_toman || 0) > 0);
+  const qty = Math.max(1, Math.min(10, Math.floor(Number(quantity || 1))));
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Free course duplicate check ONLY if student still has a healthy (active, non-revoked, unexpired) code
+  if (!isPaid && !forceNew && !orderId) {
+    const healthyFree = await activeDb.prepare(`
+      SELECT e.id, e.access_code_id, e.access_code_plain, e.expires_at, a.revoked
+      FROM student_enrollments e
+      LEFT JOIN access_codes a ON a.id = e.access_code_id
+      WHERE e.user_id = ? AND e.course_id = ? AND e.status = 'active'
+      ORDER BY e.created_at DESC
+      LIMIT 1
+    `).bind(user.id, course.id).first();
+
+    if (
+      healthyFree &&
+      healthyFree.access_code_plain &&
+      Number(healthyFree.revoked || 0) === 0 &&
+      Number(healthyFree.expires_at || 0) > nowSec
+    ) {
+      return {
+        reused: true,
+        access_code_id: healthyFree.access_code_id,
+        access_code_plain: healthyFree.access_code_plain,
+        access_codes: [healthyFree.access_code_plain],
+        expires_at: Number(healthyFree.expires_at),
+      };
+    }
   }
 
-  await db.prepare(`
-    INSERT INTO student_enrollments (
-      id, user_id, course_id, order_id, access_code_id, access_code_plain, expires_at, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
-  `).bind(id, userId, courseId, orderId, accessCodeId, accessCodePlain, expiresAt).run();
+  const validDays = Math.max(1, Math.min(1825, Number(course?.valid_days || 180)));
+  const maxDevices = Math.max(1, Math.min(10, Number(course?.max_devices || 2)));
+  const scope = String(course?.access_scope || course?.topic || '*').trim() || '*';
+  const expiresAt = nowSec + validDays * 86400;
+  const studentName = String(user?.full_name || 'دانش‌آموز مثلب').trim().slice(0, 100);
+  const studentPhone = String(user?.phone || '').trim();
+  const baseNote = note || `دوره: ${String(course?.title || '').slice(0, 80)}${studentPhone ? ` • ${studentPhone}` : ''}`;
+
+  const issued = [];
+  const stmts = [];
+
+  for (let i = 0; i < qty; i++) {
+    const plainCode = generateAccessCodeFn();
+    const codeHash = await hashAccessCodeFn(env, plainCode);
+    const codePreview = `${plainCode.slice(0, 4)}-****-${plainCode.slice(-4)}`;
+    const codeId = crypto.randomUUID();
+    const enrollId = crypto.randomUUID();
+    const itemNote = qty > 1 ? `${baseNote} (${i + 1}/${qty})` : baseNote;
+
+    issued.push({ codeId, enrollId, plainCode, codePreview });
+
+    stmts.push(
+      activeDb.prepare(`
+        INSERT INTO access_codes (
+          id, code_hash, code_preview, student_name, student_note,
+          allowed_scope, max_devices, revoked, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `).bind(codeId, codeHash, codePreview, studentName, itemNote.slice(0, 200), scope, maxDevices, expiresAt)
+    );
+
+    stmts.push(
+      activeDb.prepare(`
+        INSERT INTO student_enrollments (
+          id, user_id, course_id, order_id, access_code_id,
+          access_code_plain, expires_at, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+      `).bind(enrollId, user.id, course.id, orderId, codeId, plainCode, expiresAt)
+    );
+  }
+
+  await activeDb.batch(stmts);
 
   return {
-    id,
-    access_code_id: accessCodeId,
-    access_code_plain: accessCodePlain,
+    reused: false,
+    access_code_id: issued[0].codeId,
+    access_code_plain: issued.map((x) => x.plainCode).join(' , '),
+    access_codes: issued.map((x) => x.plainCode),
     expires_at: expiresAt,
+    quantity: qty,
+  };
+}
+
+/**
+ * Atomically fulfills a paid order with 1..10 independent access codes & enrollments.
+ * Uses order_fulfillments PRIMARY KEY inside a single D1 batch() transaction to guarantee
+ * exactly-once issuance even under concurrent webhook/callback/admin retries.
+ */
+export async function fulfillPaidOrderMultiLicense(db, env, orderRow, gatewayRefId = '', {
+  generateAccessCodeFn,
+  hashAccessCodeFn,
+}) {
+  const activeDb = db || env.DB;
+  await ensureV85Schema(activeDb);
+
+  // Fast idempotency check
+  const freshOrder = await activeDb
+    .prepare(`SELECT * FROM payment_orders WHERE id = ? LIMIT 1`)
+    .bind(orderRow.id)
+    .first();
+  const order = freshOrder || orderRow;
+
+  if (order.status === 'paid' && order.issued_code_plain) {
+    const existingCodes = String(order.issued_code_plain).split(/\s*,\s*/).filter(Boolean);
+    return {
+      already_paid: true,
+      order_code: order.order_code,
+      issued_code_id: order.issued_code_id,
+      issued_code_plain: order.issued_code_plain,
+      issued_codes: existingCodes,
+      quantity: existingCodes.length || Number(order.quantity || 1),
+    };
+  }
+
+  const course = await activeDb
+    .prepare(`SELECT * FROM courses WHERE id = ? LIMIT 1`)
+    .bind(order.course_id)
+    .first();
+
+  if (!course) {
+    throw Object.assign(new Error('دوره مرتبط با این سفارش یافت نشد.'), { status: 404 });
+  }
+
+  const user = await activeDb
+    .prepare(`SELECT * FROM student_accounts WHERE id = ? LIMIT 1`)
+    .bind(order.user_id)
+    .first();
+
+  const qty = Math.max(1, Math.min(10, Math.floor(Number(order.quantity || 1))));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date().toISOString();
+  const validDays = Math.max(1, Math.min(1825, Number(course.valid_days || 180)));
+  const maxDevices = Math.max(1, Math.min(10, Number(course.max_devices || 2)));
+  const scope = String(course.access_scope || course.topic || '*').trim() || '*';
+  const expiresAt = nowSec + validDays * 86400;
+  const studentName = String(user?.full_name || order.student_name || 'دانش‌آموز مثلب').trim().slice(0, 100);
+  const studentPhone = String(user?.phone || order.student_phone || '').trim();
+  const baseNote = `سفارش ${order.order_code} • ${String(course.title || '').slice(0, 60)}${studentPhone ? ` • ${studentPhone}` : ''}`;
+
+  const issued = [];
+  for (let i = 0; i < qty; i++) {
+    const plainCode = generateAccessCodeFn();
+    const codeHash = await hashAccessCodeFn(env, plainCode);
+    const codePreview = `${plainCode.slice(0, 4)}-****-${plainCode.slice(-4)}`;
+    issued.push({
+      codeId: crypto.randomUUID(),
+      enrollId: crypto.randomUUID(),
+      plainCode,
+      codePreview,
+      codeHash,
+      itemNote: (qty > 1 ? `${baseNote} (${i + 1}/${qty})` : baseNote).slice(0, 200),
+    });
+  }
+
+  const allCodesList = issued.map((x) => x.plainCode);
+  const joinedCodes = allCodesList.join(' , ');
+
+  const stmts = [
+    // Guard statement: guarantees exactly-once fulfillment across concurrent callbacks/clicks
+    activeDb.prepare(`
+      INSERT INTO order_fulfillments (order_id, order_code, issued_codes_json, fulfilled_at)
+      VALUES (?, ?, ?, ?)
+    `).bind(order.id, order.order_code, JSON.stringify(allCodesList), nowIso),
+  ];
+
+  for (const item of issued) {
+    stmts.push(
+      activeDb.prepare(`
+        INSERT INTO access_codes (
+          id, code_hash, code_preview, student_name, student_note,
+          allowed_scope, max_devices, revoked, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `).bind(item.codeId, item.codeHash, item.codePreview, studentName, item.itemNote, scope, maxDevices, expiresAt)
+    );
+    stmts.push(
+      activeDb.prepare(`
+        INSERT INTO student_enrollments (
+          id, user_id, course_id, order_id, access_code_id,
+          access_code_plain, expires_at, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+      `).bind(item.enrollId, order.user_id, order.course_id, order.id, item.codeId, item.plainCode, expiresAt)
+    );
+  }
+
+  stmts.push(
+    activeDb.prepare(`
+      UPDATE payment_orders
+      SET status = 'paid',
+          gateway_ref_id = ?,
+          issued_code_id = ?,
+          issued_code_plain = ?,
+          paid_at = ?
+      WHERE id = ?
+    `).bind(String(gatewayRefId || order.gateway_ref_id || 'VERIFIED').slice(0, 120), issued[0].codeId, joinedCodes, nowIso, order.id)
+  );
+
+  try {
+    await activeDb.batch(stmts);
+  } catch (err) {
+    const errMsg = String(err?.message || err || '');
+    if (/UNIQUE|PRIMARY KEY|CONSTRAINT/i.test(errMsg)) {
+      const committed = await activeDb
+        .prepare(`SELECT order_code, status, issued_code_id, issued_code_plain, quantity FROM payment_orders WHERE id = ? LIMIT 1`)
+        .bind(order.id)
+        .first();
+      if (committed && committed.status === 'paid') {
+        const codes = String(committed.issued_code_plain || '').split(/\s*,\s*/).filter(Boolean);
+        return {
+          already_paid: true,
+          order_code: committed.order_code,
+          issued_code_id: committed.issued_code_id,
+          issued_code_plain: committed.issued_code_plain,
+          issued_codes: codes,
+          quantity: codes.length || Number(committed.quantity || 1),
+        };
+      }
+    }
+    throw err;
+  }
+
+  return {
+    already_paid: false,
+    order_code: order.order_code,
+    issued_code_id: issued[0].codeId,
+    issued_code_plain: joinedCodes,
+    issued_codes: allCodesList,
+    expires_at: expiresAt,
+    quantity: qty,
   };
 }
 

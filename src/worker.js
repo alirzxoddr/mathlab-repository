@@ -86,9 +86,7 @@ import {
   verifyUserSession,
 } from "./accounts.js";
 import {
-  fulfillPaidOrder,
   getPaymentSettings,
-  grantCourseToStudent,
   requestPaypingPayment,
   requestZarinpalPayment,
   requestZibalPayment,
@@ -107,6 +105,8 @@ import {
 } from "./smart_c2c.js";
 import {
   ensureV85Schema,
+  fulfillPaidOrderMultiLicense,
+  grantCourseMultiLicense,
   handleForgotPasswordRequest,
   handleResetPasswordConfirm,
   handleSaveRecoveryEmail,
@@ -562,7 +562,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v8.5-zero-cost-otp",
+          engine: "mathlab-enterprise-v8.6-multi-purchase-otp",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -3053,7 +3053,14 @@ export default {
           return reply({ detail: "این دوره رایگان نیست؛ لطفاً از طریق صفحه خرید اقدام کنید." }, 400);
         }
 
-        const grant = await grantCourseToStudent(db, env, { user, course, orderId: null });
+        const grant = await grantCourseMultiLicense(db, env, {
+          user,
+          course,
+          orderId: null,
+          quantity: 1,
+          generateAccessCodeFn: generateAccessCode,
+          hashAccessCodeFn: hashAccessCode,
+        });
         return withBookmark(
           reply({
             enrolled: true,
@@ -3084,7 +3091,14 @@ export default {
 
         const course = mapCourseRow(courseRow);
         if (!course.is_paid || course.effective_price_toman <= 0) {
-          const grant = await grantCourseToStudent(db, env, { user, course: courseRow, orderId: null });
+          const grant = await grantCourseMultiLicense(db, env, {
+            user,
+            course: courseRow,
+            orderId: null,
+            quantity: 1,
+            generateAccessCodeFn: generateAccessCode,
+            hashAccessCodeFn: hashAccessCode,
+          });
           return withBookmark(
             reply({
               mode: "free",
@@ -3100,28 +3114,33 @@ export default {
           return reply({ detail: "درگاه پرداخت انتخاب‌شده فعال نیست." }, 400);
         }
 
+        const quantity = Math.max(1, Math.min(10, Math.floor(Number(body.quantity || 1))));
+        const forceNew = Boolean(body.force_new);
         const orderId = crypto.randomUUID();
         const orderCode = `ML-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-        const amountToman = course.effective_price_toman;
+        const amountToman = course.effective_price_toman * quantity;
 
         if (gateway === "smart_c2c") {
           const nowSec = Math.floor(Date.now() / 1000);
-          // Reuse existing unexpired pending_sms order for the same student & course
-          const existingPending = await db
-            .prepare(
-              `SELECT * FROM payment_orders
-               WHERE user_id = ? AND course_id = ? AND gateway = 'smart_c2c'
-                 AND status = 'pending_sms' AND expires_at_ts > ?
-               ORDER BY created_at DESC LIMIT 1`
-            )
-            .bind(user.id, course.id, nowSec + 60)
-            .first();
+          // Reuse existing unexpired pending_sms order ONLY if same quantity & not forcing a new one
+          const existingPending = forceNew
+            ? null
+            : await db
+                .prepare(
+                  `SELECT * FROM payment_orders
+                   WHERE user_id = ? AND course_id = ? AND gateway = 'smart_c2c'
+                     AND status = 'pending_sms' AND expires_at_ts > ? AND COALESCE(quantity, 1) = ?
+                   ORDER BY created_at DESC LIMIT 1`
+                )
+                .bind(user.id, course.id, nowSec + 60, quantity)
+                .first();
 
           if (existingPending && Number(existingPending.payable_amount_toman) > 0) {
             return withBookmark(
               reply({
                 mode: "smart_c2c",
                 order_code: existingPending.order_code,
+                quantity: Number(existingPending.quantity || 1),
                 base_amount_toman: Number(existingPending.amount_toman),
                 payable_amount_toman: Number(existingPending.payable_amount_toman),
                 payable_amount_rial: Number(existingPending.payable_amount_toman) * 10,
@@ -3142,8 +3161,8 @@ export default {
               `INSERT INTO payment_orders (
                 id, order_code, user_id, course_id, student_name, student_phone,
                 amount_toman, payable_amount_toman, unique_offset_toman, expires_at_ts,
-                gateway, status
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'smart_c2c', 'pending_sms')`
+                quantity, gateway, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'smart_c2c', 'pending_sms')`
             )
             .bind(
               orderId,
@@ -3155,7 +3174,8 @@ export default {
               amountToman,
               payableAmountToman,
               offsetToman,
-              expiresAtTs
+              expiresAtTs,
+              quantity
             )
             .run();
 
@@ -3164,6 +3184,7 @@ export default {
               {
                 mode: "smart_c2c",
                 order_code: orderCode,
+                quantity,
                 base_amount_toman: amountToman,
                 payable_amount_toman: payableAmountToman,
                 payable_amount_rial: payableAmountToman * 10,
@@ -3185,8 +3206,8 @@ export default {
             .prepare(
               `INSERT INTO payment_orders (
                 id, order_code, user_id, course_id, student_name, student_phone,
-                amount_toman, gateway, receipt_note, receipt_url, status
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'card_to_card', ?, ?, 'pending_review')`
+                amount_toman, quantity, gateway, receipt_note, receipt_url, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'card_to_card', ?, ?, 'pending_review')`
             )
             .bind(
               orderId,
@@ -3196,6 +3217,7 @@ export default {
               user.full_name,
               user.phone,
               amountToman,
+              quantity,
               receiptNote,
               receiptUrl
             )
@@ -3206,9 +3228,12 @@ export default {
               {
                 mode: "card_to_card",
                 order_code: orderCode,
+                quantity,
                 status: "pending_review",
                 message:
-                  "فیش واریزی شما ثبت شد! پس از تایید مدرس در پنل مدیریت، کد اشتراک اختصاصی به‌صورت خودکار در بخش «دوره‌های من» ظاهر می‌شود.",
+                  quantity > 1
+                    ? `فیش واریزی برای ${quantity} اشتراک ثبت شد! پس از تایید مدرس، هر ${quantity} کد اشتراک مستقل در پنل شما فعال می‌شود.`
+                    : "فیش واریزی شما ثبت شد! پس از تایید مدرس در پنل مدیریت، کد اشتراک اختصاصی به‌صورت خودکار در بخش «دوره‌های من» ظاهر می‌شود.",
               },
               201
             )
@@ -3216,7 +3241,7 @@ export default {
         }
 
         const callbackUrl = `${url.origin}/api/payments/callback/${encodeURIComponent(gateway)}?order=${encodeURIComponent(orderCode)}`;
-        const desc = `خرید دوره ${course.title} — ${user.full_name} (${orderCode})`;
+        const desc = `خرید دوره ${course.title}${quantity > 1 ? ` (${quantity} عدد)` : ""} — ${user.full_name} (${orderCode})`;
         let gwRes;
 
         if (gateway === "zarinpal") {
@@ -3252,8 +3277,8 @@ export default {
           .prepare(
             `INSERT INTO payment_orders (
               id, order_code, user_id, course_id, student_name, student_phone,
-              amount_toman, gateway, gateway_authority, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
+              amount_toman, quantity, gateway, gateway_authority, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
           )
           .bind(
             orderId,
@@ -3263,6 +3288,7 @@ export default {
             user.full_name,
             user.phone,
             amountToman,
+            quantity,
             gateway,
             gwRes.authority
           )
@@ -3344,7 +3370,10 @@ export default {
         }
 
         if (verification.verified) {
-          await fulfillPaidOrder(db, env, orderRow, verification.refId);
+          await fulfillPaidOrderMultiLicense(db, env, orderRow, verification.refId, {
+            generateAccessCodeFn: generateAccessCode,
+            hashAccessCodeFn: hashAccessCode,
+          });
           return Response.redirect(
             `${url.origin}/#payment-result?order=${encodeURIComponent(orderRow.order_code)}&status=paid`,
             302
@@ -3445,11 +3474,12 @@ export default {
           };
         }
 
-        const fulfilled = await fulfillPaidOrder(
+        const fulfilled = await fulfillPaidOrderMultiLicense(
           db,
           env,
           matchOrder,
-          `SMS-AUTO:${normSender}:${Number(matchOrder.payable_amount_toman)}`
+          `SMS-AUTO:${normSender}:${Number(matchOrder.payable_amount_toman)}`,
+          { generateAccessCodeFn: generateAccessCode, hashAccessCodeFn: hashAccessCode }
         );
 
         ctx.waitUntil(
@@ -3587,7 +3617,7 @@ export default {
         const oCode = decodeURIComponent(orderStatusMatch[1]);
         const row = await db
           .prepare(
-            `SELECT o.order_code, o.status, o.payable_amount_toman, o.amount_toman,
+            `SELECT o.order_code, o.status, o.payable_amount_toman, o.amount_toman, COALESCE(o.quantity, 1) AS quantity,
                     o.expires_at_ts, o.issued_code_plain, o.gateway_ref_id, c.title AS course_title
              FROM payment_orders o
              LEFT JOIN courses c ON c.id = o.course_id
@@ -3607,6 +3637,7 @@ export default {
           reply({
             order_code: row.order_code,
             course_title: row.course_title || "",
+            quantity: Number(row.quantity || 1),
             status: expired ? "expired" : row.status,
             payable_amount_toman: Number(row.payable_amount_toman || row.amount_toman || 0),
             expires_at_ts: Number(row.expires_at_ts || 0),
@@ -3854,7 +3885,13 @@ export default {
           return withBookmark(reply({ rejected: oid }));
         }
 
-        const fulfilled = await fulfillPaidOrder(db, env, row, row.receipt_note || "MANUAL-APPROVED");
+        const fulfilled = await fulfillPaidOrderMultiLicense(
+          db,
+          env,
+          row,
+          row.receipt_note || "MANUAL-APPROVED",
+          { generateAccessCodeFn: generateAccessCode, hashAccessCodeFn: hashAccessCode }
+        );
         ctx.waitUntil(
           recordAudit(db, {
             requestId,
@@ -3901,7 +3938,15 @@ export default {
         const course = await db.prepare("SELECT * FROM courses WHERE id = ?").bind(courseId).first();
         if (!course) return reply({ detail: "دوره مورد نظر یافت نشد." }, 404);
 
-        const grant = await grantCourseToStudent(db, env, { user, course, orderId: null });
+        const grant = await grantCourseMultiLicense(db, env, {
+          user,
+          course,
+          orderId: null,
+          quantity: Math.max(1, Math.min(10, Math.floor(Number(body.quantity || 1)))),
+          forceNew: true,
+          generateAccessCodeFn: generateAccessCode,
+          hashAccessCodeFn: hashAccessCode,
+        });
         return withBookmark(
           reply({
             granted: true,
@@ -3997,7 +4042,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v8.5-zero-cost-otp",
+            engine: "mathlab-enterprise-v8.6-multi-purchase-otp",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
