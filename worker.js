@@ -104,7 +104,14 @@ import {
   normalizeSender,
   parseIranianBankDepositSms,
 } from "./smart_c2c.js";
-
+import {
+  ensureV85Schema,
+  handleForgotPasswordRequest,
+  handleResetPasswordConfirm,
+  handleSaveRecoveryEmail,
+  handleTelegramOtpUpdate,
+  setupTelegramOtpWebhook,
+} from "./zero_cost_otp.js";
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
     id TEXT PRIMARY KEY,
