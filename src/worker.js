@@ -113,6 +113,15 @@ import {
   handleTelegramOtpUpdate,
   setupTelegramOtpWebhook,
 } from "./zero_cost_otp.js";
+import {
+  applyWalletAndReferralDiscount,
+  autoCaptureExamMistakes,
+  creditReferralOnPaidOrder,
+  ensureV90Schema,
+  handleGrowthApi,
+  recordReferralOnRegister,
+  runWeeklyTelegramReports,
+} from "./growth_engine.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -351,6 +360,7 @@ async function ensureSchema(env) {
       try { await env.DB.prepare(sql).run(); } catch {}
     }
     await ensureV85Schema(env.DB);
+    await ensureV90Schema(env.DB);
     schemaReady = true;
   } catch (err) {
     console.error("Schema bootstrap error:", err);
@@ -562,7 +572,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v8.6-multi-purchase-otp",
+          engine: "mathlab-enterprise-v9.0-super-suite",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -593,6 +603,7 @@ export default {
       pathname.startsWith("/api/auth") ||
       pathname.startsWith("/api/account") ||
       pathname.startsWith("/api/telegram") ||
+      pathname.startsWith("/api/growth") ||
       pathname.startsWith("/api/payments") ||
       pathname.startsWith("/api/storage") ||
       pathname.startsWith("/api/vault") ||
@@ -1147,6 +1158,10 @@ export default {
         const higher = Number(batchResults[1]?.results?.[0]?.higher_count || 0);
         const participants = Math.max(1, Number(batchResults[2]?.results?.[0]?.total_count || 1));
         const finalSubId = batchResults[3]?.results?.[0]?.id || subId;
+
+        if (loggedUser) {
+          ctx.waitUntil(autoCaptureExamMistakes(db, loggedUser.id, examId, questions, answers));
+        }
 
         return withBookmark(
           reply({
@@ -2779,6 +2794,9 @@ export default {
           .bind(uid, fullName, phone, grade, hash, salt, nowIso, nowIso)
           .run();
 
+        if (body.ref_code) {
+          await recordReferralOnRegister(db, uid, body.ref_code);
+        }
         const userObj = { id: uid, full_name: fullName, phone, grade, status: "active", created_at: nowIso };
         const token = await createUserSessionToken(env, userObj);
         ctx.waitUntil(
@@ -2984,6 +3002,19 @@ export default {
         return withBookmark(reply(out.body, out.status));
       }
 
+      // ==================== MATHLAB v9.0 SUPER GROWTH & LEARNING API ====================
+      if (pathname.startsWith("/api/growth/") || pathname.startsWith("/api/admin/growth/")) {
+        const growthOut = await handleGrowthApi(request, env, db, {
+          pathname,
+          method,
+          verifyUserSession,
+          verifyOwnerRequest,
+        });
+        if (growthOut) {
+          return withBookmark(reply(growthOut.body, growthOut.status));
+        }
+      }
+
       // Upload payment receipt image (<= 5 MB) for Card-to-Card orders via Telegram Vault
       if (pathname === "/api/account/upload-receipt" && method === "POST") {
         const user = await verifyUserSession(request, env, db);
@@ -3109,16 +3140,55 @@ export default {
         }
 
         const payInfo = await getPaymentSettings(db, env);
+        const quantity = Math.max(1, Math.min(10, Math.floor(Number(body.quantity || 1))));
+        const forceNew = Boolean(body.force_new);
+        const useWallet = Boolean(body.use_wallet);
+        const orderId = crypto.randomUUID();
+        const orderCode = `ML-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+        const rawAmountToman = course.effective_price_toman * quantity;
+
+        const discountInfo = await applyWalletAndReferralDiscount(
+          db,
+          user.id,
+          rawAmountToman,
+          useWallet,
+          orderCode
+        );
+        const amountToman = discountInfo.final_amount_toman;
+
+        // If wallet + referral discount fully covered the purchase, issue codes immediately!
+        if (amountToman <= 0) {
+          await db
+            .prepare(
+              `INSERT INTO payment_orders (
+                id, order_code, user_id, course_id, student_name, student_phone,
+                amount_toman, quantity, gateway, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'wallet', 'pending')`
+            )
+            .bind(orderId, orderCode, user.id, course.id, user.full_name, user.phone, rawAmountToman, quantity)
+            .run();
+          const newOrderRow = await db.prepare("SELECT * FROM payment_orders WHERE id = ?").bind(orderId).first();
+          const fulfilled = await fulfillPaidOrderMultiLicense(db, env, newOrderRow, "WALLET-FULL", {
+            generateAccessCodeFn: generateAccessCode,
+            hashAccessCodeFn: hashAccessCode,
+          });
+          return withBookmark(
+            reply({
+              mode: "free",
+              wallet_paid: true,
+              order_code: orderCode,
+              wallet_used_toman: discountInfo.wallet_used_toman,
+              referral_discount_toman: discountInfo.referral_discount_toman,
+              access_code: fulfilled.issued_code_plain,
+              issued_codes: fulfilled.issued_codes,
+            })
+          );
+        }
+
         const allowedGw = payInfo.publicConfig.gateways.find((g) => g.id === gateway);
         if (!allowedGw) {
           return reply({ detail: "درگاه پرداخت انتخاب‌شده فعال نیست." }, 400);
         }
-
-        const quantity = Math.max(1, Math.min(10, Math.floor(Number(body.quantity || 1))));
-        const forceNew = Boolean(body.force_new);
-        const orderId = crypto.randomUUID();
-        const orderCode = `ML-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-        const amountToman = course.effective_price_toman * quantity;
 
         if (gateway === "smart_c2c") {
           const nowSec = Math.floor(Date.now() / 1000);
@@ -3374,6 +3444,7 @@ export default {
             generateAccessCodeFn: generateAccessCode,
             hashAccessCodeFn: hashAccessCode,
           });
+          ctx.waitUntil(creditReferralOnPaidOrder(db, env, orderRow));
           return Response.redirect(
             `${url.origin}/#payment-result?order=${encodeURIComponent(orderRow.order_code)}&status=paid`,
             302
@@ -3481,6 +3552,7 @@ export default {
           `SMS-AUTO:${normSender}:${Number(matchOrder.payable_amount_toman)}`,
           { generateAccessCodeFn: generateAccessCode, hashAccessCodeFn: hashAccessCode }
         );
+        ctx.waitUntil(creditReferralOnPaidOrder(db, env, matchOrder));
 
         ctx.waitUntil(
           recordAudit(db, {
@@ -3892,6 +3964,7 @@ export default {
           row.receipt_note || "MANUAL-APPROVED",
           { generateAccessCodeFn: generateAccessCode, hashAccessCodeFn: hashAccessCode }
         );
+        ctx.waitUntil(creditReferralOnPaidOrder(db, env, row));
         ctx.waitUntil(
           recordAudit(db, {
             requestId,
@@ -4042,7 +4115,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v8.6-multi-purchase-otp",
+            engine: "mathlab-enterprise-v9.0-super-suite",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
@@ -4089,5 +4162,10 @@ export default {
         isOverload ? { "Retry-After": "2" } : {}
       );
     }
+  },
+
+  // Cloudflare Cron Trigger: Weekly Telegram Analytics Report (e.g. 0 17 * * 4 -> Thu 20:30 Iran)
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runWeeklyTelegramReports(env));
   },
 };
