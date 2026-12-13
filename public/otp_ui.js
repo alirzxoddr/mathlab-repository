@@ -184,7 +184,7 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          setMsg(data.error || 'خطا در ارسال درخواست.', true);
+          setMsg(data.error || data.detail || 'خطا در ارسال درخواست.', true);
           return;
         }
         phone2.value = phone;
@@ -220,7 +220,7 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          setMsg(data.error || 'خطا در تغییر رمز عبور.', true);
+          setMsg(data.error || data.detail || 'خطا در تغییر رمز عبور.', true);
           return;
         }
         setMsg(data.message || 'رمز عبور با موفقیت تغییر کرد.', false);
