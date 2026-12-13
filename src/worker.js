@@ -1,5 +1,5 @@
 /**
- * MATHLAB Enterprise Edge v4
+ * MATHLAB Enterprise Edge v4 + v8.5 Zero-Cost OTP & Multi-Purchase Upgrade
  * Architecture:
  *  - Zero Cold Start Cloudflare Workers (V8 Isolates across 300+ global edge POPs)
  *  - Cloudflare D1 Global Read Replication via Sessions API (withSession + x-d1-bookmark)
@@ -9,6 +9,7 @@
  *  - Cloudflare Turnstile Bot Protection (free unlimited challenges)
  *  - Tamper-Evident Security Audit Logs + Request Tracing (X-Request-Id)
  *  - Multi-Cloud S3 Pool (Backblaze B2 + ArvanCloud + Cloudflare R2 + Custom S3)
+ *  - Zero-Cost Smart Waterfall OTP (Bale Safir -> Telegram Direct -> Email -> Telegram Self-Service -> Admin Fallback)
  */
 
 import {
@@ -97,44 +98,21 @@ import {
 } from "./payments.js";
 import {
   allocateUniquePayableAmount,
+  computeSmsDedupHash,
+  constantTimeSecretMatch,
+  generateWebhookSecret,
+  isSenderAllowed,
+  normalizeSender,
+  parseIranianBankDepositSms,
 } from "./smart_c2c.js";
 import {
-  generateTgPairCode,
-  generateTgSecretToken,
-  getTelegramWebhookStatus,
-  handleTelegramWebhookUpdate,
-  parseAdminChatIds,
-  sendOrderToAdminTelegram,
-  sendTestApprovalCard,
-  setupTelegramOrderWebhook,
-} from "./tg_orders.js";
-import {
-  checkFraudBlacklist,
-  evaluateOrderRisk,
-  grantProvisionalCourseAccess,
-  inspectReceiptImageBinary,
-  killSwitchFraudOrder,
-  sha256BytesHex,
-  unbanStudentPhone,
-  upgradeProvisionalToFull,
-} from "./antifraud.js";
-import {
-  generateChatShortCode,
-  generateChatToken,
-  getChatSettings,
-  hashChatToken,
-  pushChatMessageToAdminTelegram,
-  saveChatSettings,
-  verifyVisitorChatSession,
-} from "./chat.js";
-import {
-  buildDynamicSitemapXml,
-  buildHomepageCrawlLinksHtml,
-  buildHomepageHeadInjection,
-  buildRobotsTxt,
-  renderCourseSsrPage,
-  renderExamSsrPage,
-} from "./seo.js";
+  ensureV85Schema,
+  handleForgotPasswordRequest,
+  handleResetPasswordConfirm,
+  handleSaveRecoveryEmail,
+  handleTelegramOtpUpdate,
+  setupTelegramOtpWebhook,
+} from "./zero_cost_otp.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS exams (
@@ -331,8 +309,7 @@ const SCHEMA_STATEMENTS = [
     access_code_plain TEXT NOT NULL DEFAULT '',
     expires_at INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    UNIQUE(user_id, course_id)
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
   )`,
   `CREATE TABLE IF NOT EXISTS site_settings (
     key TEXT PRIMARY KEY,
@@ -343,49 +320,19 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_orders_user_created ON payment_orders (user_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_auth ON payment_orders (gateway_authority)`,
   `CREATE INDEX IF NOT EXISTS idx_enroll_user ON student_enrollments (user_id, status)`,
-  `CREATE TABLE IF NOT EXISTS tg_processed_updates (
-    update_id INTEGER PRIMARY KEY,
-    processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS fraud_blacklist (
+  `CREATE TABLE IF NOT EXISTS sms_webhook_logs (
     id TEXT PRIMARY KEY,
-    entry_type TEXT NOT NULL,
-    entry_value TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    UNIQUE(entry_type, entry_value)
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_blacklist_lookup ON fraud_blacklist (entry_type, entry_value)`,
-  `CREATE TABLE IF NOT EXISTS chat_sessions (
-    id TEXT PRIMARY KEY,
-    short_code TEXT UNIQUE NOT NULL,
-    session_token_hash TEXT UNIQUE NOT NULL,
-    user_id TEXT,
-    visitor_name TEXT NOT NULL,
-    visitor_phone TEXT NOT NULL,
-    topic TEXT NOT NULL DEFAULT 'پشتیبانی آنلاین',
-    status TEXT NOT NULL DEFAULT 'open',
-    unread_admin INTEGER NOT NULL DEFAULT 0,
-    unread_visitor INTEGER NOT NULL DEFAULT 0,
-    last_message_preview TEXT NOT NULL DEFAULT '',
-    last_message_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    dedup_hash TEXT UNIQUE NOT NULL,
+    sender TEXT NOT NULL DEFAULT '',
+    raw_preview TEXT NOT NULL DEFAULT '',
+    parsed_deposit INTEGER NOT NULL DEFAULT 0,
+    extracted_toman INTEGER NOT NULL DEFAULT 0,
+    matched_order_code TEXT NOT NULL DEFAULT '',
+    result_status TEXT NOT NULL DEFAULT 'ignored',
+    result_note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
   )`,
-  `CREATE TABLE IF NOT EXISTS chat_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    sender TEXT NOT NULL,
-    sender_name TEXT NOT NULL DEFAULT '',
-    body TEXT NOT NULL DEFAULT '',
-    attachment_url TEXT NOT NULL DEFAULT '',
-    tg_msg_id INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_chat_msg_sess_id ON chat_messages (session_id, id)`,
-  `CREATE INDEX IF NOT EXISTS idx_chat_msg_tg ON chat_messages (tg_msg_id)`,
-  `CREATE INDEX IF NOT EXISTS idx_chat_sess_status_last ON chat_sessions (status, last_message_at DESC)`,
-  `CREATE INDEX IF NOT EXISTS idx_chat_sess_phone ON chat_sessions (visitor_phone)`,
+  `CREATE INDEX IF NOT EXISTS idx_sms_logs_created ON sms_webhook_logs (created_at DESC)`,
 ];
 
 let schemaReady = false;
@@ -399,18 +346,11 @@ async function ensureSchema(env) {
       "ALTER TABLE payment_orders ADD COLUMN payable_amount_toman INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE payment_orders ADD COLUMN unique_offset_toman INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE payment_orders ADD COLUMN expires_at_ts INTEGER NOT NULL DEFAULT 0",
-      "ALTER TABLE payment_orders ADD COLUMN receipt_sha256 TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE payment_orders ADD COLUMN tracking_hash TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE payment_orders ADD COLUMN risk_score INTEGER NOT NULL DEFAULT 0",
-      "ALTER TABLE payment_orders ADD COLUMN risk_reasons_json TEXT NOT NULL DEFAULT '[]'",
-      "ALTER TABLE payment_orders ADD COLUMN provisional_until_ts INTEGER NOT NULL DEFAULT 0",
-      "ALTER TABLE payment_orders ADD COLUMN submit_ip_hash TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE media_files ADD COLUMN sha256_hex TEXT NOT NULL DEFAULT ''",
-      "ALTER TABLE media_files ADD COLUMN forensics_json TEXT NOT NULL DEFAULT '{}'",
     ];
     for (const sql of safeAlters) {
       try { await env.DB.prepare(sql).run(); } catch {}
     }
+    await ensureV85Schema(env.DB);
     schemaReady = true;
   } catch (err) {
     console.error("Schema bootstrap error:", err);
@@ -474,7 +414,6 @@ function mapExamRow(row, stripAnswers = true) {
     created_at: row.created_at,
   };
 }
-
 
 function mapCourseRow(row) {
   return {
@@ -623,7 +562,7 @@ export default {
       return reply(
         {
           status: "ok",
-          engine: "mathlab-enterprise-v8.6-edge-seo-pro",
+          engine: "mathlab-enterprise-v8.5-zero-cost-otp",
           cold_start: "0ms (Cloudflare V8 Isolate)",
           db_configured: Boolean(env.DB),
           read_replication_ready: Boolean(env.DB && typeof env.DB.withSession === "function"),
@@ -653,9 +592,8 @@ export default {
       pathname.startsWith("/api/admin") ||
       pathname.startsWith("/api/auth") ||
       pathname.startsWith("/api/account") ||
-      pathname.startsWith("/api/payments") ||
       pathname.startsWith("/api/telegram") ||
-      pathname.startsWith("/api/chat") ||
+      pathname.startsWith("/api/payments") ||
       pathname.startsWith("/api/storage") ||
       pathname.startsWith("/api/vault") ||
       pathname.startsWith("/api/student") ||
@@ -925,7 +863,7 @@ export default {
           db.prepare("SELECT * FROM courses WHERE status = 'published' ORDER BY featured DESC, created_at DESC LIMIT 100"),
         ]);
 
-        const [payInfo, chatConfig] = await Promise.all([getPaymentSettings(db, env), getChatSettings(db)]);
+        const payInfo = await getPaymentSettings(db, env);
         const exams = (exRes.results || []).map((r) => mapExamRow(r, true));
         const lessons = (lsRes.results || []).map(mapLessonRow);
         const courses = (coRes.results || []).map(mapCourseRow);
@@ -951,7 +889,6 @@ export default {
               lessons,
               courses,
               payment_config: payInfo.publicConfig,
-              chat_config: chatConfig,
               vault_videos: vaultVideos,
               turnstile_enabled: Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY),
               turnstile_site_key: (env.TURNSTILE_SITE_KEY || "").trim() || null,
@@ -2825,10 +2762,6 @@ export default {
           return reply({ detail: "رمز عبور باید حداقل ۶ کاراکتر باشد." }, 400);
         }
 
-        const blReg = await checkFraudBlacklist(db, phone, ipHash);
-        if (blReg) {
-          return reply({ detail: "امکان ثبت‌نام برای این شماره یا شبکه به‌دلیل مسدودیت امنیتی وجود ندارد." }, 403);
-        }
         const exists = await db.prepare("SELECT id FROM student_accounts WHERE phone = ?").bind(phone).first();
         if (exists) {
           return reply({ detail: "این شماره موبایل قبلاً ثبت‌نام کرده است؛ لطفاً از تب ورود وارد شوید." }, 409);
@@ -2932,7 +2865,7 @@ export default {
               `SELECT o.*, c.title AS course_title
                FROM payment_orders o
                LEFT JOIN courses c ON c.id = o.course_id
-               WHERE o.user_id = ? AND o.status != 'quoted'
+               WHERE o.user_id = ?
                ORDER BY o.created_at DESC LIMIT 50`
             )
             .bind(user.id),
@@ -3013,6 +2946,44 @@ export default {
         return withBookmark(reply({ updated: true, full_name: fullName, grade }));
       }
 
+      // ==================== ZERO-COST SMART WATERFALL OTP & TELEGRAM WEBHOOK (v8.5) ====================
+      if (pathname === "/api/account/forgot-password" && method === "POST") {
+        const out = await handleForgotPasswordRequest(request, env, db);
+        return withBookmark(reply(out.body, out.status));
+      }
+
+      if (pathname === "/api/account/reset-password" && method === "POST") {
+        const out = await handleResetPasswordConfirm(request, env, db, hashUserPassword);
+        return withBookmark(reply(out.body, out.status));
+      }
+
+      if (pathname === "/api/account/recovery-email" && method === "POST") {
+        const out = await handleSaveRecoveryEmail(request, env, db, verifyUserSession);
+        return withBookmark(reply(out.body, out.status));
+      }
+
+      if (pathname === "/api/telegram/webhook" && method === "POST") {
+        const expectedSecret = String(env.TG_WEBHOOK_SECRET || "").trim();
+        if (!expectedSecret) {
+          return reply({ detail: "متغیر TG_WEBHOOK_SECRET در Cloudflare Secrets تنظیم نشده است." }, 503);
+        }
+        const providedSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+        const secretOk = await constantTimeSecretMatch(expectedSecret, providedSecret);
+        if (!secretOk) {
+          return reply({ detail: "Invalid Telegram webhook secret." }, 401);
+        }
+        const update = await readJsonWithLimit(request, 65536);
+        await handleTelegramOtpUpdate(update, env, db);
+        return withBookmark(reply({ ok: true }));
+      }
+
+      if (pathname === "/api/admin/telegram/setup-otp-webhook" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const out = await setupTelegramOtpWebhook(env, url.origin);
+        return withBookmark(reply(out.body, out.status));
+      }
+
       // Upload payment receipt image (<= 5 MB) for Card-to-Card orders via Telegram Vault
       if (pathname === "/api/account/upload-receipt" && method === "POST") {
         const user = await verifyUserSession(request, env, db);
@@ -3028,24 +2999,6 @@ export default {
         if (bytes.byteLength > 5 * 1024 * 1024) {
           return reply({ detail: "حجم تصویر فیش نباید بیشتر از ۵ مگابایت باشد." }, 413);
         }
-        const forensics = inspectReceiptImageBinary(bytes, file.type || "");
-        if (!forensics.validMagic) {
-          return reply(
-            { detail: "فایل انتخاب‌شده یک تصویر معتبر (JPEG / PNG / WebP) نیست؛ لطفاً اسکرین‌شات اصلی رسید بانکی را آپلود کنید." },
-            400
-          );
-        }
-        const receiptSha = await sha256BytesHex(bytes);
-        const dupExisting = await db
-          .prepare("SELECT order_code FROM payment_orders WHERE receipt_sha256 = ? LIMIT 1")
-          .bind(receiptSha)
-          .first();
-        if (dupExisting) {
-          return reply(
-            { detail: "این تصویر فیش قبلاً در سفارش دیگری ثبت شده است و امکان استفاده مجدد ندارد." },
-            409
-          );
-        }
         const mediaId = crypto.randomUUID();
         const tgRes = await uploadBlobToTelegram(
           env,
@@ -3056,27 +3009,19 @@ export default {
         const fileUrl = `${url.origin}/api/tg-file/${encodeURIComponent(mediaId)}`;
         await db
           .prepare(
-            `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url, sha256_hex, forensics_json)
-             VALUES (?, ?, 'receipts', 'Telegram Encrypted Vault', 'telegram-private-channel', ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url)
+             VALUES (?, ?, 'receipts', 'Telegram Encrypted Vault', 'telegram-private-channel', ?, ?, ?, ?)`
           )
           .bind(
             mediaId,
             file.name || "receipt.jpg",
             `${tgRes.file_id}|${tgRes.token_index}|${tgRes.message_id}`,
             tgRes.size_bytes,
-            forensics.detectedType || file.type || "image/jpeg",
-            fileUrl,
-            receiptSha,
-            JSON.stringify(forensics)
+            file.type || "image/jpeg",
+            fileUrl
           )
           .run();
-        return withBookmark(
-          reply({
-            receipt_url: fileUrl,
-            receipt_sha256: receiptSha,
-            forensics_ok: !forensics.editorDetected,
-          })
-        );
+        return withBookmark(reply({ receipt_url: fileUrl }));
       }
 
       // ==================== COURSES STOREFRONT & ENROLLMENT (FREE + PAID) ====================
@@ -3121,81 +3066,6 @@ export default {
       }
 
       // ==================== PAYMENT CHECKOUT & GATEWAY CALLBACKS ====================
-      // Reserve a unique non-round payable amount & challenge code for Pure-Telegram Card-to-Card
-      if (pathname === "/api/payments/c2c-quote" && method === "POST") {
-        const user = await verifyUserSession(request, env, db);
-        if (!user) return reply({ detail: "برای خرید دوره ابتدا وارد پنل کاربری خود شوید." }, 401);
-        const bl = await checkFraudBlacklist(db, user.phone, ipHash);
-        if (bl) return reply({ detail: "حساب یا شبکه شما در لیست مسدودیت امنیتی قرار دارد." }, 403);
-
-        const body = await readJsonWithLimit(request, 8192);
-        const courseRow = await db
-          .prepare("SELECT * FROM courses WHERE id = ? AND status = 'published'")
-          .bind(String(body.course_id || "").trim())
-          .first();
-        if (!courseRow) return reply({ detail: "دوره یافت نشد." }, 404);
-        const course = mapCourseRow(courseRow);
-        const payInfo = await getPaymentSettings(db, env);
-        const baseToman = course.effective_price_toman;
-        const nowSec = Math.floor(Date.now() / 1000);
-        const expiryMin = Math.max(10, Math.min(120, Number(payInfo.settings.af_order_expiry_minutes || 30)));
-
-        let payableToman = baseToman;
-        let offsetToman = 0;
-        if (payInfo.settings.af_unique_amount_enabled && baseToman > 0) {
-          // Reuse active unique offset if student already quoted this course within window
-          const existingQ = await db
-            .prepare(
-              `SELECT payable_amount_toman, unique_offset_toman, expires_at_ts
-               FROM payment_orders
-               WHERE user_id = ? AND course_id = ? AND status = 'quoted' AND expires_at_ts > ?
-               ORDER BY created_at DESC LIMIT 1`
-            )
-            .bind(user.id, course.id, nowSec + 60)
-            .first();
-          if (existingQ && Number(existingQ.payable_amount_toman) > 0) {
-            payableToman = Number(existingQ.payable_amount_toman);
-            offsetToman = Number(existingQ.unique_offset_toman || 0);
-          } else {
-            const alloc = await allocateUniquePayableAmount(db, baseToman);
-            payableToman = alloc.payableAmountToman;
-            offsetToman = alloc.offsetToman;
-            await db
-              .prepare(
-                `INSERT INTO payment_orders (
-                  id, order_code, user_id, course_id, student_name, student_phone,
-                  amount_toman, payable_amount_toman, unique_offset_toman, expires_at_ts,
-                  gateway, status, submit_ip_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'card_to_card', 'quoted', ?)`
-              )
-              .bind(
-                crypto.randomUUID(),
-                `QT-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`,
-                user.id,
-                course.id,
-                user.full_name,
-                user.phone,
-                baseToman,
-                payableToman,
-                offsetToman,
-                nowSec + expiryMin * 60,
-                ipHash
-              )
-              .run();
-          }
-        }
-
-        return withBookmark(
-          reply({
-            base_amount_toman: baseToman,
-            payable_amount_toman: payableToman,
-            payable_amount_rial: payableToman * 10,
-            unique_offset_toman: offsetToman,
-            expiry_minutes: expiryMin,
-          })
-        );
-      }
-
       if (pathname === "/api/payments/checkout" && method === "POST") {
         const user = await verifyUserSession(request, env, db);
         if (!user) return reply({ detail: "برای خرید دوره ابتدا وارد پنل کاربری خود شوید." }, 401);
@@ -3234,101 +3104,46 @@ export default {
         const orderCode = `ML-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
         const amountToman = course.effective_price_toman;
 
-        if (gateway === "card_to_card") {
-          if (receiptNote.length < 4 && !receiptUrl) {
-            return reply({ detail: "لطفاً کد پیگیری واریز (یا تصویر فیش) را وارد کنید." }, 400);
-          }
-
-          // Retrieve server-computed SHA-256 & binary forensics if receipt was uploaded
-          let receiptSha256 = "";
-          let imageForensics = null;
-          if (receiptUrl && receiptUrl.includes("/api/tg-file/")) {
-            try {
-              const mediaId = decodeURIComponent(receiptUrl.split("/api/tg-file/")[1].split("?")[0]);
-              const mRow = await db
-                .prepare("SELECT sha256_hex, forensics_json FROM media_files WHERE id = ?")
-                .bind(mediaId)
-                .first();
-              if (mRow) {
-                receiptSha256 = String(mRow.sha256_hex || "");
-                imageForensics = safeJsonParse(mRow.forensics_json, null);
-              }
-            } catch {}
-          }
-
-          // Resolve unique quoted amount if student used unique-amount quote
-          const nowSecC2c = Math.floor(Date.now() / 1000);
-          let payableToman = amountToman;
-          let uniqueOffsetToman = 0;
-          const activeQuote = await db
+        if (gateway === "smart_c2c") {
+          const nowSec = Math.floor(Date.now() / 1000);
+          // Reuse existing unexpired pending_sms order for the same student & course
+          const existingPending = await db
             .prepare(
-              `SELECT id, payable_amount_toman, unique_offset_toman
-               FROM payment_orders
-               WHERE user_id = ? AND course_id = ? AND status = 'quoted' AND expires_at_ts > ?
+              `SELECT * FROM payment_orders
+               WHERE user_id = ? AND course_id = ? AND gateway = 'smart_c2c'
+                 AND status = 'pending_sms' AND expires_at_ts > ?
                ORDER BY created_at DESC LIMIT 1`
             )
-            .bind(user.id, course.id, nowSecC2c - 300)
+            .bind(user.id, course.id, nowSec + 60)
             .first();
-          if (activeQuote && Number(activeQuote.payable_amount_toman) > 0) {
-            payableToman = Number(activeQuote.payable_amount_toman);
-            uniqueOffsetToman = Number(activeQuote.unique_offset_toman || 0);
-            await db.prepare("DELETE FROM payment_orders WHERE id = ?").bind(activeQuote.id).run();
-          }
 
-          const risk = await evaluateOrderRisk(db, {
-            user,
-            course: courseRow,
-            amountToman,
-            receiptNote,
-            receiptUrl,
-            receiptSha256,
-            imageForensics,
-            ipHash,
-            settings: payInfo.settings,
-          });
-
-          if (risk.hardBlock) {
-            ctx.waitUntil(
-              recordAudit(db, {
-                requestId,
-                actor: user.phone,
-                action: "order.antifraud_hard_block",
-                target: course.id,
-                status: "blocked",
-                ipHash,
-                userAgent,
-                meta: { reasons: risk.reasons },
+          if (existingPending && Number(existingPending.payable_amount_toman) > 0) {
+            return withBookmark(
+              reply({
+                mode: "smart_c2c",
+                order_code: existingPending.order_code,
+                base_amount_toman: Number(existingPending.amount_toman),
+                payable_amount_toman: Number(existingPending.payable_amount_toman),
+                payable_amount_rial: Number(existingPending.payable_amount_toman) * 10,
+                unique_offset_toman: Number(existingPending.unique_offset_toman || 0),
+                expires_at_ts: Number(existingPending.expires_at_ts),
+                card: payInfo.publicConfig.card_to_card,
+                status: "pending_sms",
               })
             );
-            return reply({ detail: risk.hardBlockMessage || "درخواست پرداخت توسط لایه ضدتقلب مسدود شد." }, 409);
           }
 
-          let finalStatus = "pending_review";
-          let issuedCodeId = "";
-          let issuedCodePlain = "";
-          let provisionalUntilTs = 0;
-
-          if (risk.eligibleForProvisional) {
-            const prov = await grantProvisionalCourseAccess(db, env, {
-              user,
-              course: courseRow,
-              orderId,
-              hours: payInfo.settings.af_provisional_hours || 24,
-            });
-            finalStatus = "provisional";
-            issuedCodeId = prov.access_code_id;
-            issuedCodePlain = prov.access_code_plain;
-            provisionalUntilTs = prov.provisional_until_ts;
-          }
+          const { payableAmountToman, offsetToman } = await allocateUniquePayableAmount(db, amountToman);
+          const expiryMin = payInfo.secrets.smartC2cExpiryMinutes || 30;
+          const expiresAtTs = nowSec + expiryMin * 60;
 
           await db
             .prepare(
               `INSERT INTO payment_orders (
                 id, order_code, user_id, course_id, student_name, student_phone,
-                amount_toman, payable_amount_toman, unique_offset_toman, gateway, receipt_note, receipt_url,
-                receipt_sha256, tracking_hash, risk_score, risk_reasons_json,
-                provisional_until_ts, issued_code_id, issued_code_plain, submit_ip_hash, status
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'card_to_card', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                amount_toman, payable_amount_toman, unique_offset_toman, expires_at_ts,
+                gateway, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'smart_c2c', 'pending_sms')`
             )
             .bind(
               orderId,
@@ -3338,59 +3153,62 @@ export default {
               user.full_name,
               user.phone,
               amountToman,
-              payableToman,
-              uniqueOffsetToman,
-              receiptNote,
-              receiptUrl,
-              receiptSha256,
-              risk.trackingHash,
-              risk.riskScore,
-              JSON.stringify(risk.reasons),
-              provisionalUntilTs,
-              issuedCodeId,
-              issuedCodePlain,
-              ipHash,
-              finalStatus
+              payableAmountToman,
+              offsetToman,
+              expiresAtTs
             )
             .run();
-
-          let tgSent = { sent: false };
-          try {
-            tgSent = await sendOrderToAdminTelegram(env, db, payInfo.settings, {
-              order_code: orderCode,
-              course_title: course.title,
-              student_name: user.full_name,
-              student_phone: user.phone,
-              amount_toman: amountToman,
-              payable_amount_toman: payableToman,
-              receipt_note: receiptNote,
-              receipt_url: receiptUrl,
-              status: finalStatus,
-              risk_score: risk.riskScore,
-              risk_reasons: risk.reasons,
-              issued_code_plain: issuedCodePlain,
-            });
-          } catch {}
 
           return withBookmark(
             reply(
               {
-                mode: finalStatus === "provisional" ? "provisional" : "card_to_card",
+                mode: "smart_c2c",
                 order_code: orderCode,
-                course_title: course.title,
-                amount_toman: amountToman,
-                status: finalStatus,
-                risk_score: risk.riskScore,
-                provisional_hours: payInfo.settings.af_provisional_hours || 24,
-                provisional_until_ts: provisionalUntilTs,
-                issued_code_plain: issuedCodePlain,
-                telegram_notified: Boolean(tgSent.sent),
+                base_amount_toman: amountToman,
+                payable_amount_toman: payableAmountToman,
+                payable_amount_rial: payableAmountToman * 10,
+                unique_offset_toman: offsetToman,
+                expires_at_ts: expiresAtTs,
+                card: payInfo.publicConfig.card_to_card,
+                status: "pending_sms",
+              },
+              201
+            )
+          );
+        }
+
+        if (gateway === "card_to_card") {
+          if (receiptNote.length < 4 && !receiptUrl) {
+            return reply({ detail: "لطفاً کد پیگیری واریز (یا تصویر فیش) را وارد کنید." }, 400);
+          }
+          await db
+            .prepare(
+              `INSERT INTO payment_orders (
+                id, order_code, user_id, course_id, student_name, student_phone,
+                amount_toman, gateway, receipt_note, receipt_url, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'card_to_card', ?, ?, 'pending_review')`
+            )
+            .bind(
+              orderId,
+              orderCode,
+              user.id,
+              course.id,
+              user.full_name,
+              user.phone,
+              amountToman,
+              receiptNote,
+              receiptUrl
+            )
+            .run();
+
+          return withBookmark(
+            reply(
+              {
+                mode: "card_to_card",
+                order_code: orderCode,
+                status: "pending_review",
                 message:
-                  finalStatus === "provisional"
-                    ? `بررسی اولیه ضدتقلب تایید شد! دسترسی موقت ${payInfo.settings.af_provisional_hours || 24} ساعته روی ۱ دستگاه برای شما فعال شد تا هم‌اکنون یادگیری را شروع کنید؛ پس از تایید نهایی مدرس در تلگرام، اشتراک شما به دوره کامل ارتقا می‌یابد.`
-                    : tgSent.sent
-                    ? "فیش واریزی شما برای تایید امنیتی به تلگرام مدرس ارسال شد! به محض تایید تک‌کلیکی مدرس، همین صفحه خودکار باز می‌شود."
-                    : "فیش واریزی شما ثبت شد! پس از تایید مدرس، کد اشتراک به‌صورت خودکار برای شما صادر می‌شود.",
+                  "فیش واریزی شما ثبت شد! پس از تایید مدرس در پنل مدیریت، کد اشتراک اختصاصی به‌صورت خودکار در بخش «دوره‌های من» ظاهر می‌شود.",
               },
               201
             )
@@ -3563,6 +3381,203 @@ export default {
         return withBookmark(reply({ order: row }));
       }
 
+      // ==================== SMART CARD-TO-CARD SMS WEBHOOK & LIVE POLLING (v8.1) ====================
+      // Shared processor used by BOTH live phone webhook AND Admin Simulator
+      const processIncomingBankSms = async (sender, smsBody, isDryRun = false) => {
+        const payInfo = await getPaymentSettings(db, env);
+        const allowCheck = isSenderAllowed(sender, payInfo.secrets.smartC2cAllowedSenders);
+        const parsed = parseIranianBankDepositSms(smsBody);
+        const rawPreview = String(smsBody || "").trim().slice(0, 260);
+        const normSender = normalizeSender(sender) || String(sender || "unknown").slice(0, 40);
+
+        if (!allowCheck) {
+          return {
+            matched: false,
+            status: "rejected_sender",
+            note: `فرستنده (${normSender}) در لیست شماره‌های مجاز بانک نیست.`,
+            parsed,
+          };
+        }
+
+        if (!parsed.isDeposit || !parsed.candidateAmountsToman.length) {
+          return {
+            matched: false,
+            status: "ignored_not_deposit",
+            note: parsed.reason || "پیامک واریز معتبر نبود.",
+            parsed,
+          };
+        }
+
+        // Look up matching unexpired pending_sms order (also allows 10-min grace window after expiry)
+        const nowSec = Math.floor(Date.now() / 1000);
+        const placeholders = parsed.candidateAmountsToman.map(() => "?").join(",");
+        const matchOrder = await db
+          .prepare(
+            `SELECT * FROM payment_orders
+             WHERE status = 'pending_sms'
+               AND gateway = 'smart_c2c'
+               AND payable_amount_toman IN (${placeholders})
+               AND expires_at_ts > ?
+             ORDER BY created_at DESC LIMIT 1`
+          )
+          .bind(...parsed.candidateAmountsToman, nowSec - 600)
+          .first();
+
+        if (!matchOrder) {
+          return {
+            matched: false,
+            status: "unmatched_amount",
+            note: `واریز ${parsed.candidateAmountsToman[0].toLocaleString("en-US")} تومان تشخیص داده شد اما سفارش در انتظار با این مبلغ دقیق پیدا نشد.`,
+            parsed,
+          };
+        }
+
+        if (isDryRun) {
+          return {
+            matched: true,
+            dry_run: true,
+            status: "dry_run_matched",
+            order_code: matchOrder.order_code,
+            student_name: matchOrder.student_name,
+            payable_amount_toman: Number(matchOrder.payable_amount_toman),
+            note: `تطابق موفق (شبیه‌سازی)! سفارش ${matchOrder.order_code} متعلق به ${matchOrder.student_name} آماده تایید خودکار است.`,
+            parsed,
+          };
+        }
+
+        const fulfilled = await fulfillPaidOrder(
+          db,
+          env,
+          matchOrder,
+          `SMS-AUTO:${normSender}:${Number(matchOrder.payable_amount_toman)}`
+        );
+
+        ctx.waitUntil(
+          recordAudit(db, {
+            requestId,
+            actor: "sms_webhook",
+            action: "order.smart_c2c_auto_verified",
+            target: matchOrder.order_code,
+            status: "success",
+            ipHash,
+            userAgent,
+            meta: {
+              sender: normSender,
+              payable_toman: Number(matchOrder.payable_amount_toman),
+              code: fulfilled.issued_code_plain,
+            },
+          })
+        );
+
+        return {
+          matched: true,
+          status: "matched_paid",
+          order_code: matchOrder.order_code,
+          student_name: matchOrder.student_name,
+          issued_code_plain: fulfilled.issued_code_plain,
+          payable_amount_toman: Number(matchOrder.payable_amount_toman),
+          note: `پرداخت سفارش ${matchOrder.order_code} تایید شد و کد اشتراک خودکار صادر گردید.`,
+          parsed,
+        };
+      };
+
+      // PUBLIC WEBHOOK FOR OWNER'S PHONE (iOS Shortcuts / Android SMS Forwarder)
+      if (pathname === "/api/payments/sms-webhook" && method === "POST") {
+        const rl = await checkRateLimit(db, `smswh:${ipHash}`, 60, 60, 60);
+        if (!rl.allowed) return reply({ detail: "تعداد درخواست بیش از حد مجاز است." }, 429);
+
+        const payInfo = await getPaymentSettings(db, env);
+        const expectedSecret = payInfo.secrets.smsWebhookSecret;
+        if (!expectedSecret) {
+          return reply({ detail: "کلید امنیتی وبهوک پیامک هنوز تنظیم نشده است." }, 503);
+        }
+
+        const authHeader = request.headers.get("Authorization") || "";
+        const providedSecret =
+          request.headers.get("X-Webhook-Secret") ||
+          (authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "") ||
+          url.searchParams.get("secret") ||
+          "";
+
+        const secretOk = await constantTimeSecretMatch(expectedSecret, providedSecret);
+        if (!secretOk) {
+          return reply({ detail: "کلید امنیتی وبهوک (Secret) نامعتبر است." }, 401);
+        }
+
+        // Accept JSON, Form-URL-Encoded, or plain text from any iOS Shortcut or Android Forwarder app!
+        const ct = (request.headers.get("Content-Type") || "").toLowerCase();
+        let sender = url.searchParams.get("sender") || url.searchParams.get("from") || "";
+        let smsBody = "";
+
+        if (ct.includes("application/json")) {
+          const j = await readJsonWithLimit(request, 32768);
+          // Support flat JSON & nested { data: [{ body, from }] } structures
+          const firstData = Array.isArray(j.data) ? j.data[0] : j.data;
+          smsBody = String(
+            j.message ?? j.text ?? j.body ?? j.sms ?? j.msg ?? j.content ??
+            firstData?.message ?? firstData?.body ?? firstData?.text ?? ""
+          );
+          sender = String(
+            j.sender ?? j.from ?? j.number ?? j.phone ??
+            firstData?.sender ?? firstData?.from ?? firstData?.number ?? sender
+          );
+        } else if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
+          const fd = await request.formData();
+          smsBody = String(fd.get("message") || fd.get("text") || fd.get("body") || fd.get("sms") || fd.get("msg") || "");
+          sender = String(fd.get("sender") || fd.get("from") || fd.get("number") || sender);
+        } else {
+          smsBody = await request.text();
+        }
+
+        if (!smsBody.trim()) {
+          return reply({ detail: "متن پیامک خالی ارسال شده است." }, 400);
+        }
+
+        const dedupHash = await computeSmsDedupHash(sender, smsBody);
+        const dup = await db
+          .prepare("SELECT matched_order_code, result_status FROM sms_webhook_logs WHERE dedup_hash = ?")
+          .bind(dedupHash)
+          .first();
+        if (dup) {
+          return withBookmark(
+            reply({ ok: true, duplicate: true, status: dup.result_status, order_code: dup.matched_order_code })
+          );
+        }
+
+        const outcome = await processIncomingBankSms(sender, smsBody, false);
+        const extractedToman = Number(outcome.parsed?.candidateAmountsToman?.[0] || 0);
+
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO sms_webhook_logs (
+              id, dedup_hash, sender, raw_preview, parsed_deposit, extracted_toman,
+              matched_order_code, result_status, result_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            dedupHash,
+            String(sender || "").slice(0, 60),
+            String(smsBody || "").trim().slice(0, 260),
+            outcome.parsed?.isDeposit ? 1 : 0,
+            extractedToman,
+            outcome.order_code || "",
+            outcome.status,
+            String(outcome.note || "").slice(0, 260)
+          )
+          .run();
+
+        return withBookmark(
+          reply({
+            ok: true,
+            matched: outcome.matched,
+            status: outcome.status,
+            order_code: outcome.order_code || null,
+            extracted_toman: extractedToman,
+            note: outcome.note,
+          })
+        );
+      }
 
       // LIVE ORDER STATUS POLL (Student Checkout Modal polls every 5s)
       const orderStatusMatch = pathname.match(/^\/api\/payments\/orders\/([^/]+)\/status$/);
@@ -3596,83 +3611,85 @@ export default {
             payable_amount_toman: Number(row.payable_amount_toman || row.amount_toman || 0),
             expires_at_ts: Number(row.expires_at_ts || 0),
             remaining_seconds: Math.max(0, Number(row.expires_at_ts || 0) - nowSec),
-            issued_code_plain: row.status === "paid" || row.status === "provisional" ? row.issued_code_plain : "",
+            issued_code_plain: row.status === "paid" ? row.issued_code_plain : "",
             gateway_ref_id: row.gateway_ref_id || "",
           })
         );
       }
 
-      // ==================== PURE-TELEGRAM FORTRESS WEBHOOK & ADMIN SETUP (v8.4) ====================
-      if (pathname === "/api/telegram/webhook" && method === "POST") {
-        return handleTelegramWebhookUpdate(request, env, db, ctx, {
-          requestId,
-          ipHash,
-          clientIp,
-          userAgent,
-        });
+      // FALLBACK: Student submits manual receipt/tracking note if bank SMS was delayed
+      const fallbackOrderMatch = pathname.match(/^\/api\/payments\/orders\/([^/]+)\/manual-receipt$/);
+      if (fallbackOrderMatch && method === "POST") {
+        const user = await verifyUserSession(request, env, db);
+        if (!user) return reply({ detail: "وارد حساب کاربری شوید." }, 401);
+        const oCode = decodeURIComponent(fallbackOrderMatch[1]);
+        const body = await readJsonWithLimit(request, 8192);
+        const receiptNote = String(body.receipt_note || "").trim().slice(0, 300);
+        const receiptUrl = body.receipt_url ? assertSafeHttpUrl(body.receipt_url, true) || "" : "";
+        if (receiptNote.length < 4 && !receiptUrl) {
+          return reply({ detail: "کد پیگیری یا تصویر فیش را وارد کنید." }, 400);
+        }
+        const row = await db
+          .prepare("SELECT id, status FROM payment_orders WHERE order_code = ? AND user_id = ?")
+          .bind(oCode, user.id)
+          .first();
+        if (!row) return reply({ detail: "سفارش یافت نشد." }, 404);
+        if (row.status === "paid") return reply({ detail: "این سفارش قبلاً تایید شده است!" }, 400);
+
+        await db
+          .prepare("UPDATE payment_orders SET status = 'pending_review', receipt_note = ?, receipt_url = ? WHERE id = ?")
+          .bind(receiptNote, receiptUrl, row.id)
+          .run();
+
+        return withBookmark(
+          reply({
+            updated: true,
+            status: "pending_review",
+            message: "کد پیگیری شما برای بررسی مدرس ثبت شد.",
+          })
+        );
       }
 
-      if (pathname === "/api/admin/telegram/setup-webhook" && method === "POST") {
+      // ADMIN: Get Smart C2C SMS Webhook Logs
+      if (pathname === "/api/admin/sms-logs" && method === "GET") {
         const owner = await verifyOwnerRequest(request, env, db);
         if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const { results } = await db
+          .prepare("SELECT * FROM sms_webhook_logs ORDER BY created_at DESC LIMIT 30")
+          .all();
+        return withBookmark(reply({ logs: results || [] }));
+      }
 
+      // ADMIN: Test / Simulate any Iranian bank SMS right inside Admin Panel!
+      if (pathname === "/api/admin/sms-simulate" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
+        const body = await readJsonWithLimit(request, 16384);
+        const sender = String(body.sender || "700717").trim();
+        const text = String(body.text || "").trim();
+        const commitMatch = Boolean(body.commit_match);
+        if (!text) return reply({ detail: "متن پیامک نمونه را وارد کنید." }, 400);
+        const outcome = await processIncomingBankSms(sender, text, !commitMatch);
+        return withBookmark(reply({ simulation: outcome }));
+      }
+
+      // ADMIN: Auto-generate a fresh cryptographically strong Webhook Secret
+      if (pathname === "/api/admin/sms-rotate-secret" && method === "POST") {
+        const owner = await verifyOwnerRequest(request, env, db);
+        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
         const payInfo = await getPaymentSettings(db, env);
-        const cur = payInfo.settings || {};
-        const secretToken = String(env.TG_WEBHOOK_SECRET || cur.tg_webhook_secret || "").trim() || generateTgSecretToken(40);
-        const pairCode = generateTgPairCode();
-
-        const reg = await setupTelegramOrderWebhook(env, url.origin, secretToken);
-        const updated = {
-          ...cur,
-          tg_approval_enabled: true,
-          card_to_card_enabled: true,
-          tg_webhook_secret: secretToken,
-          tg_pair_code: pairCode,
-          tg_bot_username: reg.bot_username,
-        };
+        const newSecret = generateWebhookSecret();
+        const updatedSettings = { ...payInfo.settings, smart_c2c_secret: newSecret };
         await db
           .prepare(
             `INSERT INTO site_settings (key, value_json, updated_at)
              VALUES ('payment_settings', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
           )
-          .bind(JSON.stringify(updated))
+          .bind(JSON.stringify(updatedSettings))
           .run();
         ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
-
-        return withBookmark(
-          reply({
-            ok: true,
-            bot_username: reg.bot_username,
-            bot_name: reg.bot_name,
-            webhook_url: reg.webhook_url,
-            pair_deep_link: `https://t.me/${encodeURIComponent(reg.bot_username)}?start=${encodeURIComponent(pairCode)}`,
-            admin_chat_ids: parseAdminChatIds(updated, env),
-          })
-        );
-      }
-
-      if (pathname === "/api/admin/telegram/test-button" && method === "POST") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const payInfo = await getPaymentSettings(db, env);
-        const res = await sendTestApprovalCard(env, payInfo.settings);
-        return withBookmark(reply(res));
-      }
-
-
-      if (pathname === "/api/admin/telegram/status" && method === "GET") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const payInfo = await getPaymentSettings(db, env);
-        const wh = await getTelegramWebhookStatus(env);
-        return withBookmark(
-          reply({
-            webhook: wh,
-            bot_username: payInfo.settings.tg_bot_username || "",
-            admin_chat_ids: parseAdminChatIds(payInfo.settings, env),
-          })
-        );
+        return withBookmark(reply({ smart_c2c_secret: newSecret }));
       }
 
       // ==================== ADMIN: COURSES, ORDERS, STUDENTS & PAYMENT SETTINGS ====================
@@ -3817,14 +3834,13 @@ export default {
             `SELECT o.*, c.title AS course_title
              FROM payment_orders o
              LEFT JOIN courses c ON c.id = o.course_id
-             WHERE o.status != 'quoted'
              ORDER BY o.created_at DESC LIMIT 200`
           )
           .all();
         return withBookmark(reply({ orders: results || [] }));
       }
 
-      const approveOrderMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)\/(approve|reject|ban)$/);
+      const approveOrderMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)\/(approve|reject)$/);
       if (approveOrderMatch && method === "POST") {
         const owner = await verifyOwnerRequest(request, env, db);
         if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
@@ -3833,35 +3849,12 @@ export default {
         const row = await db.prepare("SELECT * FROM payment_orders WHERE id = ?").bind(oid).first();
         if (!row) return reply({ detail: "سفارش پیدا نشد." }, 404);
 
-        if (action === "ban") {
-          const killed = await killSwitchFraudOrder(db, row, { banUser: true });
-          ctx.waitUntil(
-            recordAudit(db, {
-              requestId,
-              actor: owner.sub,
-              action: "order.fraud_killswitch_admin",
-              target: row.order_code,
-              status: "success",
-              ipHash,
-              userAgent,
-            })
-          );
-          return withBookmark(reply({ ...killed }));
-        }
-
         if (action === "reject") {
-          if (row.status === "provisional") {
-            await killSwitchFraudOrder(db, row, { banUser: false });
-          } else {
-            await db.prepare("UPDATE payment_orders SET status = 'rejected' WHERE id = ? AND status != 'paid'").bind(oid).run();
-          }
+          await db.prepare("UPDATE payment_orders SET status = 'rejected' WHERE id = ? AND status != 'paid'").bind(oid).run();
           return withBookmark(reply({ rejected: oid }));
         }
 
-        const fulfilled =
-          row.status === "provisional" && row.issued_code_id
-            ? await upgradeProvisionalToFull(db, env, row, row.receipt_note || "MANUAL-FINAL-APPROVED")
-            : await fulfillPaidOrder(db, env, row, row.receipt_note || "MANUAL-APPROVED");
+        const fulfilled = await fulfillPaidOrder(db, env, row, row.receipt_note || "MANUAL-APPROVED");
         ctx.waitUntil(
           recordAudit(db, {
             requestId,
@@ -3932,14 +3925,11 @@ export default {
               zibal_merchant_set: payInfo.secrets.hasZibalSecret,
               payping_token_set: payInfo.secrets.hasPaypingSecret,
               proxy_set: payInfo.secrets.hasProxy,
-              tg_bot_configured: getTelegramConfig(env).enabled,
-              tg_admin_chat_ids: parseAdminChatIds(payInfo.settings, env),
-              tg_bot_username: payInfo.settings.tg_bot_username || "",
-              tg_webhook_ready: Boolean(env.TG_WEBHOOK_SECRET || payInfo.settings.tg_webhook_secret),
-              tg_pair_deep_link:
-                payInfo.settings.tg_bot_username && payInfo.settings.tg_pair_code
-                  ? `https://t.me/${encodeURIComponent(payInfo.settings.tg_bot_username)}?start=${encodeURIComponent(payInfo.settings.tg_pair_code)}`
-                  : "",
+              sms_secret_from_env: payInfo.secrets.smsSecretFromEnv,
+              sms_webhook_url: `${url.origin}/api/payments/sms-webhook`,
+              sms_webhook_secret_active: payInfo.secrets.smsSecretFromEnv
+                ? "(تنظیم‌شده در Cloudflare Secrets)"
+                : payInfo.settings.smart_c2c_secret || "",
             },
             active_gateways: payInfo.publicConfig.gateways,
           })
@@ -3951,6 +3941,10 @@ export default {
         if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
         const body = await readJsonWithLimit(request, 16384);
         const existingPay = await getPaymentSettings(db, env);
+        let smartSecret = String(body.smart_c2c_secret ?? existingPay.settings.smart_c2c_secret ?? "").trim().slice(0, 120);
+        if (Boolean(body.smart_c2c_enabled) && smartSecret.length < 12 && !existingPay.secrets.smsSecretFromEnv) {
+          smartSecret = generateWebhookSecret();
+        }
         const clean = {
           zarinpal_enabled: Boolean(body.zarinpal_enabled),
           zarinpal_sandbox: Boolean(body.zarinpal_sandbox),
@@ -3962,28 +3956,10 @@ export default {
           card_holder: String(body.card_holder || "").trim().slice(0, 80),
           card_bank: String(body.card_bank || "").trim().slice(0, 60),
           card_instructions: String(body.card_instructions || "").trim().slice(0, 500),
-          tg_approval_enabled:
-            body.tg_approval_enabled !== undefined
-              ? Boolean(body.tg_approval_enabled)
-              : Boolean(existingPay.settings.tg_approval_enabled),
-          tg_admin_chat_id:
-            body.tg_admin_chat_id !== undefined
-              ? String(body.tg_admin_chat_id || "").trim().slice(0, 120)
-              : String(existingPay.settings.tg_admin_chat_id || ""),
-          tg_strict_ip_filter:
-            body.tg_strict_ip_filter !== undefined
-              ? Boolean(body.tg_strict_ip_filter)
-              : Boolean(existingPay.settings.tg_strict_ip_filter),
-          tg_webhook_secret: String(existingPay.settings.tg_webhook_secret || ""),
-          tg_pair_code: String(existingPay.settings.tg_pair_code || ""),
-          tg_bot_username: String(existingPay.settings.tg_bot_username || ""),
-          af_c2c_mode: body.af_c2c_mode === "strict" ? "strict" : "provisional",
-          af_provisional_hours: Math.max(1, Math.min(72, Number(body.af_provisional_hours || 24))),
-          af_provisional_max_toman: Math.max(0, Math.floor(Number(body.af_provisional_max_toman ?? 1500000))),
-          af_max_risk_score: Math.max(0, Math.min(60, Number(body.af_max_risk_score ?? 25))),
-          af_require_receipt_image: body.af_require_receipt_image !== false,
-          af_unique_amount_enabled: body.af_unique_amount_enabled !== false,
-          af_order_expiry_minutes: Math.max(10, Math.min(120, Number(body.af_order_expiry_minutes || 30))),
+          smart_c2c_enabled: Boolean(body.smart_c2c_enabled),
+          smart_c2c_secret: smartSecret,
+          smart_c2c_allowed_senders: String(body.smart_c2c_allowed_senders || "").trim().slice(0, 400),
+          smart_c2c_expiry_minutes: Math.max(10, Math.min(120, Number(body.smart_c2c_expiry_minutes || 30))),
         };
         await db
           .prepare(
@@ -3996,452 +3972,6 @@ export default {
         ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
         const updated = await getPaymentSettings(db, env);
         return withBookmark(reply({ saved: true, active_gateways: updated.publicConfig.gateways }));
-      }
-
-
-      if (pathname === "/api/admin/blacklist" && method === "GET") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const { results } = await db
-          .prepare("SELECT * FROM fraud_blacklist ORDER BY created_at DESC LIMIT 100")
-          .all();
-        return withBookmark(reply({ items: results || [] }));
-      }
-
-      const blDelMatch = pathname.match(/^\/api\/admin\/blacklist\/([^/]+)$/);
-      if (blDelMatch && method === "DELETE") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const bid = decodeURIComponent(blDelMatch[1]);
-        const row = await db.prepare("SELECT entry_type, entry_value FROM fraud_blacklist WHERE id = ?").bind(bid).first();
-        if (row && row.entry_type === "phone") {
-          await unbanStudentPhone(db, row.entry_value);
-        } else {
-          await db.prepare("DELETE FROM fraud_blacklist WHERE id = ?").bind(bid).run();
-        }
-        return withBookmark(reply({ removed: bid }));
-      }
-
-
-      // ==================== NATIVE LIVE SUPPORT CHAT & ADMIN INBOX (v8.5) ====================
-      if (pathname === "/api/chat/config" && method === "GET") {
-        const cfg = await getChatSettings(db);
-        return withBookmark(reply({ chat_config: cfg }));
-      }
-
-      // Start or resume visitor live chat session (auto-recognizes logged-in students!)
-      if (pathname === "/api/chat/start" && method === "POST") {
-        const rl = await checkRateLimit(db, `chatstart:${ipHash}`, 15, 300, 300);
-        if (!rl.allowed) return reply({ detail: "تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره تلاش کنید." }, 429);
-
-        const body = await readJsonWithLimit(request, 8192);
-        const loggedUser = await verifyUserSession(request, env, db);
-        const topic = String(body.topic || "پشتیبانی آنلاین").trim().slice(0, 80) || "پشتیبانی آنلاین";
-
-        // 1) Try resuming existing open session from header token or logged-in user
-        const existing = await verifyVisitorChatSession(request, env, db, loggedUser);
-        if (existing && existing.status === "open") {
-          const { results } = await db
-            .prepare(
-              `SELECT id, sender, sender_name, body, attachment_url, created_at
-               FROM chat_messages WHERE session_id = ? ORDER BY id ASC LIMIT 120`
-            )
-            .bind(existing.id)
-            .all();
-
-          // If logged-in user resumed without local token, issue a fresh token for this browser
-          let issuedToken = "";
-          if (!request.headers.get("X-Chat-Token")) {
-            issuedToken = generateChatToken();
-            const tokHash = await hashChatToken(env, issuedToken);
-            await db
-              .prepare("UPDATE chat_sessions SET session_token_hash = ? WHERE id = ?")
-              .bind(tokHash, existing.id)
-              .run();
-          }
-
-          return withBookmark(
-            reply({
-              session: {
-                id: existing.id,
-                short_code: existing.short_code,
-                visitor_name: existing.visitor_name,
-                visitor_phone: existing.visitor_phone,
-                topic: existing.topic,
-                status: existing.status,
-              },
-              ...(issuedToken ? { chat_token: issuedToken } : {}),
-              messages: results || [],
-            })
-          );
-        }
-
-        const visitorName = loggedUser
-          ? loggedUser.full_name
-          : String(body.name || "").trim().slice(0, 80) || "دانش‌آموز مهمان";
-        const visitorPhone = loggedUser
-          ? loggedUser.phone
-          : normalizeIranPhone(body.phone || "");
-
-        if (!isValidIranPhone(visitorPhone)) {
-          return reply({ detail: "لطفاً شماره موبایل معتبر وارد کنید (مثلاً 09123456789)." }, 400);
-        }
-
-        const bl = await checkFraudBlacklist(db, visitorPhone, ipHash);
-        if (bl) {
-          return reply({ detail: "امکان شروع گفتگو برای این شماره وجود ندارد." }, 403);
-        }
-
-        const sessionId = crypto.randomUUID();
-        const shortCode = generateChatShortCode();
-        const rawToken = generateChatToken();
-        const tokenHash = await hashChatToken(env, rawToken);
-        const nowIso = new Date().toISOString();
-        const chatCfg = await getChatSettings(db);
-
-        const greetingText = chatCfg.chat_online
-          ? `سلام ${visitorName} عزیز! 👋 گفتگوی شما با کد ${shortCode} باز شد. سوالت رو بنویس (یا عکس بفرست) تا سریع پاسخ بدیم.`
-          : chatCfg.chat_offline_note || `سلام ${visitorName} عزیز! پیامت رو بنویس تا به محض آنلاین شدن پاسخ بدیم.`;
-
-        await db.batch([
-          db
-            .prepare(
-              `INSERT INTO chat_sessions (
-                id, short_code, session_token_hash, user_id, visitor_name, visitor_phone,
-                topic, status, unread_admin, unread_visitor, last_message_preview, last_message_at, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, ?, ?)`
-            )
-            .bind(
-              sessionId,
-              shortCode,
-              tokenHash,
-              loggedUser ? loggedUser.id : null,
-              visitorName,
-              visitorPhone,
-              topic,
-              `شروع گفتگو: ${topic}`,
-              nowIso,
-              nowIso
-            ),
-          db
-            .prepare(
-              `INSERT INTO chat_messages (session_id, sender, sender_name, body, attachment_url, tg_msg_id, created_at)
-               VALUES (?, 'system', 'پشتیبانی مثلب', ?, '', 0, ?)`
-            )
-            .bind(sessionId, greetingText, nowIso),
-        ]);
-
-        const { results } = await db
-          .prepare(
-            "SELECT id, sender, sender_name, body, attachment_url, created_at FROM chat_messages WHERE session_id = ? ORDER BY id ASC"
-          )
-          .bind(sessionId)
-          .all();
-
-        return withBookmark(
-          reply(
-            {
-              session: {
-                id: sessionId,
-                short_code: shortCode,
-                visitor_name: visitorName,
-                visitor_phone: visitorPhone,
-                topic,
-                status: "open",
-              },
-              chat_token: rawToken,
-              messages: results || [],
-            },
-            201
-          )
-        );
-      }
-
-      // Ultra-fast delta cursor poll for visitor messages (`?after_id=N`)
-      if (pathname === "/api/chat/messages" && method === "GET") {
-        const loggedUser = await verifyUserSession(request, env, db);
-        const sess = await verifyVisitorChatSession(request, env, db, loggedUser);
-        if (!sess) return reply({ active: false, messages: [] }, 200);
-
-        const afterId = Math.max(0, Math.floor(Number(url.searchParams.get("after_id") || 0)));
-        const markRead = url.searchParams.get("read") === "1";
-
-        const { results } = await db
-          .prepare(
-            `SELECT id, sender, sender_name, body, attachment_url, created_at
-             FROM chat_messages
-             WHERE session_id = ? AND id > ?
-             ORDER BY id ASC LIMIT 60`
-          )
-          .bind(sess.id, afterId)
-          .all();
-
-        if (markRead && Number(sess.unread_visitor || 0) > 0) {
-          ctx.waitUntil(
-            db.prepare("UPDATE chat_sessions SET unread_visitor = 0 WHERE id = ?").bind(sess.id).run()
-          );
-        }
-
-        return withBookmark(
-          reply({
-            active: true,
-            session: {
-              id: sess.id,
-              short_code: sess.short_code,
-              visitor_name: sess.visitor_name,
-              visitor_phone: sess.visitor_phone,
-              topic: sess.topic,
-              status: sess.status,
-              unread_visitor: markRead ? 0 : Number(sess.unread_visitor || 0),
-            },
-            messages: results || [],
-          })
-        );
-      }
-
-      // Send a new visitor chat message (stores in D1 + bridges live to Owner Telegram!)
-      if (pathname === "/api/chat/messages" && method === "POST") {
-        const rl = await checkRateLimit(db, `chatmsg:${ipHash}`, 25, 60, 120);
-        if (!rl.allowed) return reply({ detail: "سرعت ارسال پیام بیش از حد مجاز است؛ چند ثانیه صبر کنید." }, 429);
-
-        const loggedUser = await verifyUserSession(request, env, db);
-        const sess = await verifyVisitorChatSession(request, env, db, loggedUser);
-        if (!sess) return reply({ detail: "ابتدا گفتگو را شروع کنید." }, 401);
-
-        const body = await readJsonWithLimit(request, 16384);
-        const text = String(body.body || "").trim().slice(0, 1500);
-        const attachmentUrl = body.attachment_url ? assertSafeHttpUrl(body.attachment_url, true) || "" : "";
-        if (!text && !attachmentUrl) {
-          return reply({ detail: "متن پیام یا تصویر پیوست نمی‌تواند خالی باشد." }, 400);
-        }
-
-        const nowIso = new Date().toISOString();
-        const preview = text ? text.slice(0, 120) : "🖼 تصویر ارسال شد";
-
-        const ins = await db
-          .prepare(
-            `INSERT INTO chat_messages (session_id, sender, sender_name, body, attachment_url, tg_msg_id, created_at)
-             VALUES (?, 'visitor', ?, ?, ?, 0, ?)`
-          )
-          .bind(sess.id, sess.visitor_name, text, attachmentUrl, nowIso)
-          .run();
-
-        const msgId = Number(ins?.meta?.last_row_id || 0);
-        await db
-          .prepare(
-            `UPDATE chat_sessions
-             SET status = 'open',
-                 unread_admin = unread_admin + 1,
-                 last_message_preview = ?,
-                 last_message_at = ?
-             WHERE id = ?`
-          )
-          .bind(preview, nowIso, sess.id)
-          .run();
-
-        // Push to Teacher's Telegram asynchronously via waitUntil for 0ms reply latency to student!
-        ctx.waitUntil(
-          (async () => {
-            try {
-              const payInfo = await getPaymentSettings(db, env);
-              const tg = await pushChatMessageToAdminTelegram(env, db, payInfo.settings, sess, text, attachmentUrl);
-              if (tg.tgMsgId && msgId > 0) {
-                await db
-                  .prepare("UPDATE chat_messages SET tg_msg_id = ? WHERE id = ?")
-                  .bind(tg.tgMsgId, msgId)
-                  .run();
-              }
-            } catch {}
-          })()
-        );
-
-        return withBookmark(
-          reply(
-            {
-              message: {
-                id: msgId,
-                sender: "visitor",
-                sender_name: sess.visitor_name,
-                body: text,
-                attachment_url: attachmentUrl,
-                created_at: nowIso,
-              },
-            },
-            201
-          )
-        );
-      }
-
-      // Upload image attachment inside Live Chat (<= 5 MB, verified Magic Bytes -> Telegram Vault)
-      if (pathname === "/api/chat/upload" && method === "POST") {
-        const rl = await checkRateLimit(db, `chatup:${ipHash}`, 8, 300, 300);
-        if (!rl.allowed) return reply({ detail: "تعداد آپلود تصویر بیش از حد مجاز است." }, 429);
-
-        const loggedUser = await verifyUserSession(request, env, db);
-        const sess = await verifyVisitorChatSession(request, env, db, loggedUser);
-        if (!sess) return reply({ detail: "ابتدا گفتگو را شروع کنید." }, 401);
-
-        const tgCfg = getTelegramConfig(env);
-        if (!tgCfg.enabled) return reply({ detail: "ارسال تصویر فعلاً غیرفعال است." }, 400);
-
-        const form = await request.formData();
-        const file = form.get("file");
-        if (!file || typeof file === "string") return reply({ detail: "تصویری انتخاب نشده است." }, 400);
-
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        if (bytes.byteLength > 5 * 1024 * 1024) {
-          return reply({ detail: "حجم تصویر نباید بیشتر از ۵ مگابایت باشد." }, 413);
-        }
-        const forensics = inspectReceiptImageBinary(bytes, file.type || "");
-        if (!forensics.validMagic) {
-          return reply({ detail: "فقط تصاویر معتبر JPEG، PNG یا WebP مجاز هستند." }, 400);
-        }
-
-        const mediaId = crypto.randomUUID();
-        const tgRes = await uploadBlobToTelegram(
-          env,
-          bytes,
-          `chat_${sess.short_code}_${Date.now()}.jpg`,
-          `پیوست چت ${sess.short_code} — ${sess.visitor_name}`
-        );
-        const fileUrl = `${url.origin}/api/tg-file/${encodeURIComponent(mediaId)}`;
-        await db
-          .prepare(
-            `INSERT INTO media_files (id, filename, folder, provider, bucket, object_key, size_bytes, content_type, url)
-             VALUES (?, ?, 'chat-attachments', 'Telegram Encrypted Vault', 'telegram-private-channel', ?, ?, ?, ?)`
-          )
-          .bind(
-            mediaId,
-            file.name || "chat-image.jpg",
-            `${tgRes.file_id}|${tgRes.token_index}|${tgRes.message_id}`,
-            tgRes.size_bytes,
-            forensics.detectedType || "image/jpeg",
-            fileUrl
-          )
-          .run();
-
-        return withBookmark(reply({ attachment_url: fileUrl }));
-      }
-
-      // ---- OWNER LIVE INBOX APIs ----
-      if (pathname === "/api/admin/chat/sessions" && method === "GET") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const { results } = await db
-          .prepare(
-            `SELECT id, short_code, visitor_name, visitor_phone, topic, status,
-                    unread_admin, unread_visitor, last_message_preview, last_message_at, created_at
-             FROM chat_sessions
-             ORDER BY unread_admin DESC, last_message_at DESC LIMIT 100`
-          )
-          .all();
-        const totalUnread = (results || []).reduce((acc, r) => acc + Number(r.unread_admin || 0), 0);
-        return withBookmark(reply({ sessions: results || [], total_unread: totalUnread }));
-      }
-
-      const adminChatMsgMatch = pathname.match(/^\/api\/admin\/chat\/sessions\/([^/]+)\/messages$/);
-      if (adminChatMsgMatch && method === "GET") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const sid = decodeURIComponent(adminChatMsgMatch[1]);
-        const afterId = Math.max(0, Math.floor(Number(url.searchParams.get("after_id") || 0)));
-
-        const sess = await db.prepare("SELECT * FROM chat_sessions WHERE id = ?").bind(sid).first();
-        if (!sess) return reply({ detail: "گفتگو یافت نشد." }, 404);
-
-        const { results } = await db
-          .prepare(
-            `SELECT id, sender, sender_name, body, attachment_url, created_at
-             FROM chat_messages WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT 120`
-          )
-          .bind(sid, afterId)
-          .all();
-
-        if (Number(sess.unread_admin || 0) > 0) {
-          await db.prepare("UPDATE chat_sessions SET unread_admin = 0 WHERE id = ?").bind(sid).run();
-        }
-        return withBookmark(reply({ session: sess, messages: results || [] }));
-      }
-
-      const adminChatReplyMatch = pathname.match(/^\/api\/admin\/chat\/sessions\/([^/]+)\/reply$/);
-      if (adminChatReplyMatch && method === "POST") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const sid = decodeURIComponent(adminChatReplyMatch[1]);
-        const sess = await db.prepare("SELECT * FROM chat_sessions WHERE id = ?").bind(sid).first();
-        if (!sess) return reply({ detail: "گفتگو یافت نشد." }, 404);
-
-        const body = await readJsonWithLimit(request, 16384);
-        const text = String(body.body || "").trim().slice(0, 2000);
-        if (!text) return reply({ detail: "متن پاسخ خالی است." }, 400);
-
-        const nowIso = new Date().toISOString();
-        const ins = await db
-          .prepare(
-            `INSERT INTO chat_messages (session_id, sender, sender_name, body, attachment_url, tg_msg_id, created_at)
-             VALUES (?, 'admin', 'پشتیبانی مثلب', ?, '', 0, ?)`
-          )
-          .bind(sid, text, nowIso)
-          .run();
-
-        await db
-          .prepare(
-            `UPDATE chat_sessions
-             SET status = 'open',
-                 unread_admin = 0,
-                 unread_visitor = unread_visitor + 1,
-                 last_message_preview = ?,
-                 last_message_at = ?
-             WHERE id = ?`
-          )
-          .bind(text.slice(0, 120), nowIso, sid)
-          .run();
-
-        return withBookmark(
-          reply(
-            {
-              message: {
-                id: Number(ins?.meta?.last_row_id || 0),
-                sender: "admin",
-                sender_name: "پشتیبانی مثلب",
-                body: text,
-                attachment_url: "",
-                created_at: nowIso,
-              },
-            },
-            201
-          )
-        );
-      }
-
-      const adminChatStatusMatch = pathname.match(/^\/api\/admin\/chat\/sessions\/([^/]+)\/status$/);
-      if (adminChatStatusMatch && method === "POST") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const sid = decodeURIComponent(adminChatStatusMatch[1]);
-        const body = await readJsonWithLimit(request, 4096);
-        const nextStatus = body.status === "closed" ? "closed" : "open";
-        await db
-          .prepare("UPDATE chat_sessions SET status = ?, unread_admin = 0 WHERE id = ?")
-          .bind(nextStatus, sid)
-          .run();
-        return withBookmark(reply({ updated: true, status: nextStatus }));
-      }
-
-      if (pathname === "/api/admin/chat/settings" && method === "GET") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const cfg = await getChatSettings(db);
-        return withBookmark(reply({ settings: cfg }));
-      }
-
-      if (pathname === "/api/admin/chat/settings" && method === "PUT") {
-        const owner = await verifyOwnerRequest(request, env, db);
-        if (!owner) return reply({ detail: "فقط مالک سایت مجاز است." }, 401);
-        const body = await readJsonWithLimit(request, 32768);
-        const saved = await saveChatSettings(db, body);
-        ctx.waitUntil(purgeEdgeCache(url.origin, ["/api/bootstrap"]));
-        return withBookmark(reply({ saved: true, settings: saved }));
       }
 
       // ==================== FULL JSON BACKUP (OWNER ONLY) ====================
@@ -4467,7 +3997,7 @@ export default {
         return withBookmark(
           reply({
             exported_at: new Date().toISOString(),
-            engine: "mathlab-enterprise-v8.6-edge-seo-pro",
+            engine: "mathlab-enterprise-v8.5-zero-cost-otp",
             exams: (ex.results || []).map((r) => mapExamRow(r, false)),
             lessons: (ls.results || []).map(mapLessonRow),
             submissions: (sb.results || []).map(mapSubmissionRow),
@@ -4480,70 +4010,19 @@ export default {
         return reply({ detail: "مسیر API مورد نظر پیدا نشد." }, 404);
       }
 
-      // ==================== EDGE SEO: ROBOTS, SITEMAP & SSR PAGES (v8.6) ====================
-      if (pathname === "/robots.txt" && method === "GET") {
-        return new Response(buildRobotsTxt(url.origin), {
-          status: 200,
-          headers: {
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "public, max-age=3600",
-            ...API_SECURITY_HEADERS,
-          },
-        });
-      }
-
-      if (pathname === "/sitemap.xml" && method === "GET") {
-        if (!env.DB) return new Response("DB unavailable", { status: 503 });
-        await ensureSchema(env);
-        const xml = await buildDynamicSitemapXml(env.DB, url.origin);
-        return new Response(xml, {
-          status: 200,
-          headers: {
-            "Content-Type": "application/xml; charset=utf-8",
-            "Cache-Control": "public, max-age=600, s-maxage=1800",
-            ...API_SECURITY_HEADERS,
-          },
-        });
-      }
-
-      const ssrCourseMatch = pathname.match(/^\/course\/([^/]+)\/?$/);
-      if (ssrCourseMatch && method === "GET") {
-        if (!env.DB) return new Response("DB unavailable", { status: 503 });
-        await ensureSchema(env);
-        return renderCourseSsrPage(env.DB, env, url.origin, decodeURIComponent(ssrCourseMatch[1]));
-      }
-
-      const ssrExamMatch = pathname.match(/^\/exam\/([^/]+)\/?$/);
-      if (ssrExamMatch && method === "GET") {
-        if (!env.DB) return new Response("DB unavailable", { status: 503 });
-        await ensureSchema(env);
-        return renderExamSsrPage(env.DB, env, url.origin, decodeURIComponent(ssrExamMatch[1]));
-      }
-
       if (env.ASSETS) {
-        // On homepage (`/`), inject dynamic JSON-LD, Open Graph, canonical & crawlable links at the Edge!
-        if ((pathname === "/" || pathname === "/index.html") && method === "GET" && env.DB) {
-          const assetRes = await env.ASSETS.fetch(request);
-          const ct = (assetRes.headers.get("Content-Type") || "").toLowerCase();
-          if (assetRes.ok && ct.includes("text/html")) {
-            await ensureSchema(env);
-            const [headTags, crawlLinks, rawHtml] = await Promise.all([
-              buildHomepageHeadInjection(env.DB, env, url.origin),
-              buildHomepageCrawlLinksHtml(env.DB, url.origin),
-              assetRes.text(),
-            ]);
-            const enhanced = rawHtml
-              .replace("</head>", `  ${headTags}
-</head>`)
-              .replace("</body>", `${crawlLinks}
-</body>`);
-            const h = new Headers(assetRes.headers);
-            h.set("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=600");
-            return new Response(enhanced, { status: 200, headers: h });
-          }
-          return assetRes;
+        const assetRes = await env.ASSETS.fetch(request);
+        const ct = (assetRes.headers.get("Content-Type") || "").toLowerCase();
+        if (ct.includes("text/html") && typeof HTMLRewriter === "function") {
+          return new HTMLRewriter()
+            .on("body", {
+              element(el) {
+                el.append('<script src="/otp_ui.js" defer></script>', { html: true });
+              },
+            })
+            .transform(assetRes);
         }
-        return env.ASSETS.fetch(request);
+        return assetRes;
       }
       return new Response("Not Found", { status: 404, headers: API_SECURITY_HEADERS });
     } catch (err) {
