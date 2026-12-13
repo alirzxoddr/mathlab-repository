@@ -1,18 +1,14 @@
 /**
- * ============================================================================
- * MATHLAB v8.5.1 — Drop-in Zero-Cost Forgot Password UI Widget (RTL Persian)
- * ============================================================================
- * Upload to your static assets folder (next to index.html) and add:
- *   <script src="/otp_ui.js" defer></script>
- * right before </body> in index.html.
+ * MATHLAB v8.5.2 — Bulletproof Zero-Cost Forgot Password UI Widget (RTL Persian)
  */
 (function () {
-  if (window.__mlOtpUiLoaded) return;
+  if (window.__mlOtpUiVersion === '8.5.2') return;
+  window.__mlOtpUiVersion = '8.5.2';
   window.__mlOtpUiLoaded = true;
 
   const STYLE_CSS = `
     .ml-otp-backdrop {
-      position: fixed; inset: 0; z-index: 99999;
+      position: fixed; inset: 0; z-index: 999999;
       background: rgba(15, 23, 42, 0.58); backdrop-filter: blur(4px);
       display: none; align-items: center; justify-content: center; padding: 16px;
       direction: rtl; font-family: inherit;
@@ -34,13 +30,12 @@
     .ml-otp-input {
       width: 100%; box-sizing: border-box; padding: 11px 13px; border-radius: 11px;
       border: 1.5px solid #cbd5e1; font-size: 14px; outline: none; background: #f8fafc;
-      transition: border-color .15s, background .15s;
     }
     .ml-otp-input:focus { border-color: #2563eb; background: #ffffff; }
     .ml-otp-btn {
       width: 100%; margin-top: 14px; padding: 12px 14px; border-radius: 12px;
       border: none; background: #2563eb; color: #ffffff; font-weight: 700;
-      font-size: 14px; cursor: pointer; transition: opacity .15s;
+      font-size: 14px; cursor: pointer;
     }
     .ml-otp-btn:disabled { opacity: 0.6; cursor: not-allowed; }
     .ml-otp-tg-btn {
@@ -71,10 +66,12 @@
 
   function injectStyles() {
     if (document.getElementById('mlOtpStyles')) return;
-    const style = document.createElement('style');
-    style.id = 'mlOtpStyles';
-    style.textContent = STYLE_CSS;
-    document.head.appendChild(style);
+    try {
+      const style = document.createElement('style');
+      style.id = 'mlOtpStyles';
+      style.textContent = STYLE_CSS;
+      document.head.appendChild(style);
+    } catch (_) {}
   }
 
   function buildModal() {
@@ -86,7 +83,7 @@
       <div class="ml-otp-card" role="dialog" aria-modal="true" aria-labelledby="mlOtpTitle">
         <button type="button" class="ml-otp-close" id="mlOtpCloseBtn" aria-label="بستن">×</button>
         <h3 class="ml-otp-title" id="mlOtpTitle">بازیابی رمز عبور</h3>
-        <p class="ml-otp-sub">شماره موبایلی که با آن در مثلب ثبت‌نام کرده‌اید را وارد کنید تا کد ۶ رقمی به‌صورت خودکار (از طریق بله، تلگرام یا ایمیل) برایتان صادر شود.</p>
+        <p class="ml-otp-sub">شماره موبایلی که با آن در مثلب ثبت‌نام کرده‌اید را وارد کنید تا کد ۶ رقمی به‌صورت خودکار صادر شود.</p>
 
         <div id="mlOtpStep1">
           <label class="ml-otp-label" for="mlOtpPhone1">شماره موبایل</label>
@@ -237,15 +234,37 @@
     });
   }
 
+  function findAncestorWithPassword(el) {
+    let cur = el.parentElement;
+    let depth = 0;
+    while (cur && cur !== document.body && depth < 6) {
+      if (cur.querySelector('input[type="password"]')) return cur;
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return null;
+  }
+
   function createTriggerButton(container) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'ml-otp-inline-trigger';
     btn.textContent = '🔑 رمز عبور را فراموش کرده‌ام';
+    btn.style.display = 'block';
+    btn.style.width = '100%';
+    btn.style.marginTop = '10px';
+    btn.style.padding = '10px 12px';
+    btn.style.borderRadius = '12px';
+    btn.style.border = '1.5px dashed #93c5fd';
+    btn.style.background = '#eff6ff';
+    btn.style.color = '#1d4ed8';
+    btn.style.fontSize = '13.5px';
+    btn.style.fontWeight = '700';
+    btn.style.cursor = 'pointer';
     btn.addEventListener('click', () => {
       const scope = container || document;
       const phoneInput = scope.querySelector(
-        'input[type="tel"], input[name*="phone"], input[id*="phone"], input[placeholder*="09"], input[placeholder*="موبایل"]'
+        'input[type="tel"], input[name*="phone"], input[id*="phone"], input[type="text"]'
       );
       const val = phoneInput ? phoneInput.value.trim() : '';
       window.openMathlabForgotPassword(/^09\d{9}$/.test(val) ? val : '');
@@ -253,36 +272,28 @@
     return btn;
   }
 
-  // Finds the student login submit button regardless of whether it's in a <form> or <div>
   function autoAttachTrigger() {
-    const buttons = Array.from(document.querySelectorAll('button'));
+    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"]'));
     for (const submitBtn of buttons) {
       if (submitBtn.closest('#mlOtpModalBackdrop')) continue;
       if (submitBtn.classList.contains('ml-otp-inline-trigger')) continue;
 
-      const label = (submitBtn.textContent || '').replace(/\s+/g, ' ').trim();
+      const label = (submitBtn.textContent || submitBtn.value || '').replace(/\s+/g, ' ').trim();
       const isStudentLoginBtn =
         label.includes('ورود به پنل کاربری') ||
-        (label === 'ورود به حساب' && submitBtn.type === 'submit') ||
+        (label.includes('ورود به حساب') && submitBtn.type === 'submit') ||
         (label === 'ورود' && submitBtn.type === 'submit');
 
       if (!isStudentLoginBtn) continue;
 
-      // Ensure it is inside a box that actually has a password field (skip header nav buttons!)
-      const box = submitBtn.closest('form, .card, .modal, section, div');
-      const container =
-        (box && box.querySelector('input[type="password"]') ? box : null) ||
-        (box && box.parentElement && box.parentElement.querySelector('input[type="password"]') ? box.parentElement : null);
-
+      const container = findAncestorWithPassword(submitBtn);
       if (!container) continue;
 
-      // Avoid duplicate button next to this submit button
       const nextEl = submitBtn.nextElementSibling;
       if (nextEl && nextEl.classList.contains('ml-otp-inline-trigger')) continue;
       if (container.querySelector('.ml-otp-inline-trigger')) continue;
 
-      const trigger = createTriggerButton(container);
-      submitBtn.insertAdjacentElement('afterend', trigger);
+      submitBtn.insertAdjacentElement('afterend', createTriggerButton(container));
     }
   }
 
@@ -291,7 +302,13 @@
     buildModal();
     autoAttachTrigger();
     const obs = new MutationObserver(() => autoAttachTrigger());
-    obs.observe(document.body, { childList: true, subtree: true });
+    obs.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden'],
+    });
+    document.addEventListener('click', () => setTimeout(autoAttachTrigger, 60), true);
   }
 
   if (document.readyState === 'loading') {
